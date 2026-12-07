@@ -1,8 +1,8 @@
 # TODO
-- [] Use camera to scan QR code for input.   
-    - [] Wifi
-    - [] Software
-- [] Bluetooth company app for input.
+- [ ] Use camera to scan QR code for input.   
+    - [ ] Wifi
+    - [ ] Software
+- [ ] Bluetooth company app for input.
 
 # agnos-builder
 
