@@ -1,3 +1,10 @@
+#TODO
+- [] Use camera to scan QR code for input.   
+    - [] Wifi
+    - [] Software
+- [] Bluetooth company app for input.
+- 
+
 # agnos-builder
 
 This is the builder repo for AGNOS, our Ubuntu based OS. AGNOS runs on the comma 3X and [comma four](https://comma.ai/shop/comma-four).
