@@ -1,0 +1,927 @@
+From 2d5d5fc8c2e06e1f81d6c0d802a5e09f723785e4 Mon Sep 17 00:00:00 2001
+From: Taco <wangziqi2002vip@163.com>
+Date: Wed, 16 Dec 2026 01:00:55 -0500
+Subject: [PATCH 2/5] setup: scan QR codes with the cabin camera, like eSIM
+
+- the eSIM QR scanner becomes a shared QRScannerDialog (camera view,
+  validator and hints passed in); eSIM keeps its behaviour
+- setup uses it with the cabin camera from camerad over VisionIPC,
+  replacing the ffmpeg frame sources
+- setup starts camerad itself while a scanner is open, since openpilot's
+  manager isn't running yet: agnos-apps/camerad on device, CAMERAD on PC.
+  camerad is stopped when the scanner closes and dies with setup
+- CameraView can skip ui_state (follow_onroad=False), so setup doesn't
+  pull in openpilot's UI state
+- pack.sh bundles msgq and, on device, camerad into agnos-apps
+- fake_qr_camerad publishes a QR code as the cabin camera for PC testing
+---
+ .../mici/layouts/settings/network/esim_ui.py  |  83 ++-------
+ .../selfdrive/ui/mici/widgets/qr_scanner.py   | 107 ++++-------
+ openpilot/selfdrive/ui/onroad/cameraview.py   |   9 +-
+ openpilot/system/ui/lib/qr_scan.py            | 174 +++++++-----------
+ .../system/ui/lib/tests/fake_qr_camerad.py    |  69 +++++++
+ openpilot/system/ui/lib/tests/test_qr_scan.py | 119 ++++++------
+ openpilot/system/ui/mici_setup.py             |  50 ++++-
+ tools/release/pack.sh                         |  20 +-
+ 8 files changed, 301 insertions(+), 330 deletions(-)
+ create mode 100755 openpilot/system/ui/lib/tests/fake_qr_camerad.py
+
+diff --git a/openpilot/selfdrive/ui/mici/layouts/settings/network/esim_ui.py b/openpilot/selfdrive/ui/mici/layouts/settings/network/esim_ui.py
+index 0aa92c7..c897d8a 100644
+--- a/openpilot/selfdrive/ui/mici/layouts/settings/network/esim_ui.py
++++ b/openpilot/selfdrive/ui/mici/layouts/settings/network/esim_ui.py
+@@ -1,19 +1,16 @@
+-import threading
+ 
+-import numpy as np
+ import raylib_nb as rl
+ from collections.abc import Callable
+ from openpilot.cereal import log
+ from openpilot.cereal.visionipc import VisionStreamType
+ 
+-from openpilot.common import qrcode
+ from openpilot.common.swaglog import cloudlog
+ from openpilot.selfdrive.ui.mici.onroad.cabin_camera_dialog import CabinCameraView
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.lib.multilang import tr
+-from openpilot.system.ui.widgets.nav_widget import NavWidget
+ 
+ from openpilot.selfdrive.ui.mici.widgets.button import BigButton, LABEL_COLOR
++from openpilot.selfdrive.ui.mici.widgets.qr_scanner import QRScannerDialog as BaseQRScannerDialog
+ from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog, BigInputDialog, BigConfirmationDialog
+ from openpilot.common.esim.base import Profile
+ from openpilot.common.esim.lpa import parse_lpa_activation_code
+@@ -53,20 +50,18 @@ class ProfileActionButton(Widget):
+       gui_label(self._rect, "Aa", 30, color=color, alignment=TextAlignment.CENTER)
+ 
+ 
+-class QRScannerDialog(NavWidget):
+-  SCAN_INTERVAL_S = 0.25
+-  INVALID_CODE_DURATION_S = 1.0
++def _lpa_code(data: str) -> str | None:
++  try:
++    parse_lpa_activation_code(data)
++  except ValueError:
++    return None
++  return data
+ 
++
++class QRScannerDialog(BaseQRScannerDialog[str]):
+   def __init__(self, on_qr_detected: Callable[[str], None]):
+-    super().__init__()
+-    self._on_qr_detected = on_qr_detected
+-    self._camera_view = CabinCameraView("camerad", VisionStreamType.VISION_STREAM_CABIN)
+-    self._detected = False
+-    self._last_scan_time = 0.0
+-    self._invalid_code_until = 0.0
+-    self._scan_thread: threading.Thread | None = None
+-    self._scan_result: str | None = None
+-    self.set_rect(rl.Rectangle(0, 0, gui_app.width, gui_app.height))
++    super().__init__(CabinCameraView("camerad", VisionStreamType.VISION_STREAM_CABIN), _lpa_code, on_qr_detected,
++                     "hold QR code to camera", "not an LPA code")
+ 
+   def show_event(self):
+     super().show_event()
+@@ -78,62 +73,6 @@ class QRScannerDialog(NavWidget):
+     ui_state.params.put_bool("IsDriverViewEnabled", False)
+     ui_state.params.put_bool("DisableDriverCameraIR", False)
+ 
+-  def __del__(self):
+-    self._camera_view.close()
+-
+-  def _update_state(self):
+-    super()._update_state()
+-
+-    now = rl.get_time()
+-    if self._detected or not self._camera_view.frame or now < self._invalid_code_until:
+-      return
+-
+-    if self._scan_thread is not None:
+-      if self._scan_thread.is_alive():
+-        return
+-      self._scan_thread = None
+-      data = self._scan_result
+-      if data is not None:
+-        try:
+-          parse_lpa_activation_code(data)
+-        except ValueError:
+-          self._invalid_code_until = now + self.INVALID_CODE_DURATION_S
+-          self._last_scan_time = self._invalid_code_until
+-        else:
+-          self._detected = True
+-          self.dismiss(lambda: self._on_qr_detected(data))
+-        return
+-
+-    if now - self._last_scan_time < self.SCAN_INTERVAL_S:
+-      return
+-    self._last_scan_time = now
+-
+-    frame = self._camera_view.frame
+-    y = np.frombuffer(frame.data, dtype=np.uint8, count=frame.height * frame.stride).reshape(frame.height, frame.stride)
+-    gray = y[:, :frame.width].copy()  # the vision buffer is recycled under the scan thread
+-    self._scan_thread = threading.Thread(target=self._scan, args=(gray,), daemon=True)
+-    self._scan_thread.start()
+-
+-  def _scan(self, gray: np.ndarray):
+-    self._scan_result = qrcode.decode(gray)
+-
+-  def _render(self, rect):
+-    rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
+-    self._camera_view._render(rect)
+-
+-    if not self._camera_view.frame:
+-      gui_label(rect, tr("camera starting"), font_size=54, font_weight=FontWeight.BOLD,
+-                alignment=TextAlignment.CENTER)
+-    else:
+-      label_y = rect.y + rect.height * 3 / 4
+-      label_rect = rl.Rectangle(rect.x, label_y + (rect.height - label_y) / 2 - 20, rect.width, 40)
+-      text = "not an LPA code" if rl.get_time() < self._invalid_code_until else "hold QR code to camera"
+-      gui_label(label_rect, text, font_size=32, font_weight=FontWeight.MEDIUM,
+-                alignment=TextAlignment.CENTER,
+-                color=rl.Color(255, 255, 255, int(255 * 0.9)))
+-
+-    rl.end_scissor_mode()
+-
+ 
+ class InstallingProfileDialog(BigDialog):
+   DOT_STEP = 0.6
+diff --git a/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py b/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
+index f60d2f4..eda0004 100644
+--- a/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
++++ b/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
+@@ -5,33 +5,30 @@ import numpy as np
+ import raylib_nb as rl
+ 
+ from openpilot.common import qrcode
++from openpilot.selfdrive.ui.onroad.cameraview import CameraView
+ from openpilot.system.ui.lib.application import FontWeight, TextAlignment, gui_app
+-from openpilot.system.ui.lib.qr_scan import CameraSource, open_camera
++from openpilot.system.ui.lib.multilang import tr
+ from openpilot.system.ui.widgets.label import gui_label
+ from openpilot.system.ui.widgets.nav_widget import NavWidget
+ 
+-HINT_COLOR = rl.Color(255, 255, 255, int(255 * 0.9))
+-SHADE_COLOR = rl.Color(0, 0, 0, 150)
+ 
++class QRScannerDialog[T](NavWidget):
++  """Full screen camera view that decodes QR codes until `parse` accepts one, then dismisses and
++  hands the parsed value to `on_qr_detected`. Swipe down to cancel.
+ 
+-class QRScanDialog[T](NavWidget):
+-  """Full screen camera preview that decodes QR codes until `parse` accepts one, then dismisses
+-  and hands the parsed value to `on_result`. Swipe down to cancel."""
++  The camera view is passed in: the onroad UI uses its cabin camera view, apps without openpilot's
++  UI state (AGNOS setup) a plain CameraView(follow_onroad=False)."""
+   SCAN_INTERVAL_S = 0.25
+-  INVALID_CODE_DURATION_S = 1.5
++  INVALID_CODE_DURATION_S = 1.0
+ 
+-  def __init__(self, hint: str, invalid_hint: str, parse: Callable[[str], T | None], on_result: Callable[[T], None],
+-               camera_factory: Callable[[], CameraSource] = open_camera):
++  def __init__(self, camera_view: CameraView, parse: Callable[[str], T | None], on_qr_detected: Callable[[T], None],
++               hint: str, invalid_hint: str):
+     super().__init__()
++    self._camera_view = camera_view
++    self._parse = parse
++    self._on_qr_detected = on_qr_detected
+     self._hint = hint
+     self._invalid_hint = invalid_hint
+-    self._parse = parse
+-    self._on_result = on_result
+-    self._camera_factory = camera_factory
+-    self._camera: CameraSource | None = None
+-    self._texture: rl.Texture | None = None
+-    self._texture_size = (0, 0)
+-    self._shown_frame_id = 0
+     self._detected = False
+     self._last_scan_time = 0.0
+     self._invalid_code_until = 0.0
+@@ -43,35 +40,15 @@ class QRScanDialog[T](NavWidget):
+     super().show_event()
+     self._detected = False
+     self._invalid_code_until = 0.0
+-    self._shown_frame_id = 0
+-    self._camera = self._camera_factory()
+-
+-  def hide_event(self):
+-    super().hide_event()
+-    self._close_camera()
+ 
+   def __del__(self):
+-    self._close_camera()
+-
+-  def _close_camera(self):
+-    if self._camera is not None:
+-      self._camera.close()
+-      self._camera = None
++    self._camera_view.close()
+ 
+   def _update_state(self):
+     super()._update_state()
+-    if self._camera is None:
+-      return
+-
+-    frame_id, frame = self._camera.read()
+-    if frame is None:
+-      return
+-    if frame_id != self._shown_frame_id:
+-      self._shown_frame_id = frame_id
+-      self._upload(frame)
+ 
+     now = rl.get_time()
+-    if self._detected or now < self._invalid_code_until:
++    if self._detected or not self._camera_view.frame or now < self._invalid_code_until:
+       return
+ 
+     if self._scan_thread is not None:
+@@ -86,53 +63,35 @@ class QRScanDialog[T](NavWidget):
+           self._last_scan_time = self._invalid_code_until
+         else:
+           self._detected = True
+-          self.dismiss(lambda: self._on_result(value))
++          self.dismiss(lambda: self._on_qr_detected(value))
+         return
+ 
+     if now - self._last_scan_time < self.SCAN_INTERVAL_S:
+       return
+     self._last_scan_time = now
+-    self._scan_thread = threading.Thread(target=self._scan, args=(frame.copy(),), daemon=True)
++
++    frame = self._camera_view.frame
++    y = np.frombuffer(frame.data, dtype=np.uint8, count=frame.height * frame.stride).reshape(frame.height, frame.stride)
++    gray = y[:, :frame.width].copy()  # the vision buffer is recycled under the scan thread
++    self._scan_thread = threading.Thread(target=self._scan, args=(gray,), daemon=True)
+     self._scan_thread.start()
+ 
+   def _scan(self, gray: np.ndarray):
+     self._scan_result = qrcode.decode(gray)
+ 
+-  def _upload(self, gray: np.ndarray):
+-    h, w = gray.shape
+-    gray = np.ascontiguousarray(gray)
+-    if self._texture is None or self._texture_size != (w, h):
+-      if self._texture is not None:
+-        rl.unload_texture(self._texture)
+-      image = rl.Image(gray, w, h, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+-      self._texture = rl.load_texture_from_image(image)
+-      rl.set_texture_filter(self._texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+-      self._texture_size = (w, h)
+-    else:
+-      rl.update_texture(self._texture, gray)
+-
+-  def _render(self, rect: rl.Rectangle):
++  def _render(self, rect):
+     rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
+-    rl.draw_rectangle_rec(rect, rl.BLACK)
+-
+-    error = self._camera.error if self._camera is not None else None
+-    if self._texture is not None and self._shown_frame_id and not error:
+-      # fill the screen, cropping the camera image to the screen's aspect ratio
+-      tw, th = self._texture_size
+-      scale = max(rect.width / tw, rect.height / th)
+-      sw, sh = rect.width / scale, rect.height / scale
+-      src = rl.Rectangle((tw - sw) / 2, (th - sh) / 2, sw, sh)
+-      rl.draw_texture_pro(self._texture, src, rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
+-
+-      invalid = rl.get_time() < self._invalid_code_until
+-      label_rect = rl.Rectangle(rect.x, rect.y + rect.height - 64, rect.width, 64)
+-      rl.draw_rectangle_rec(label_rect, SHADE_COLOR)
+-      gui_label(label_rect, self._invalid_hint if invalid else self._hint, font_size=32, font_weight=FontWeight.MEDIUM,
+-                alignment=TextAlignment.CENTER, color=rl.Color(255, 105, 115, 255) if invalid else HINT_COLOR)
+-    elif error:
+-      gui_label(rl.Rectangle(rect.x + 20, rect.y, rect.width - 40, rect.height), "camera unavailable",
+-                font_size=48, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
++    self._camera_view._render(rect)
++
++    if not self._camera_view.frame:
++      gui_label(rect, tr("camera starting"), font_size=54, font_weight=FontWeight.BOLD,
++                alignment=TextAlignment.CENTER)
+     else:
+-      gui_label(rect, "camera starting", font_size=54, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
++      label_y = rect.y + rect.height * 3 / 4
++      label_rect = rl.Rectangle(rect.x, label_y + (rect.height - label_y) / 2 - 20, rect.width, 40)
++      text = self._invalid_hint if rl.get_time() < self._invalid_code_until else self._hint
++      gui_label(label_rect, text, font_size=32, font_weight=FontWeight.MEDIUM,
++                alignment=TextAlignment.CENTER,
++                color=rl.Color(255, 255, 255, int(255 * 0.9)))
+ 
+     rl.end_scissor_mode()
+diff --git a/openpilot/selfdrive/ui/onroad/cameraview.py b/openpilot/selfdrive/ui/onroad/cameraview.py
+index 6d295ae..2b22a02 100644
+--- a/openpilot/selfdrive/ui/onroad/cameraview.py
++++ b/openpilot/selfdrive/ui/onroad/cameraview.py
+@@ -6,7 +6,6 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
+ from openpilot.common.swaglog import cloudlog
+ from openpilot.system.ui.lib.application import gui_app
+ from openpilot.system.ui.widgets import Widget
+-from openpilot.selfdrive.ui.ui_state import ui_state
+ 
+ CONNECTION_RETRY_INTERVAL = 0.2  # seconds between connection attempts
+ 
+@@ -29,7 +28,8 @@ FRAME_COLOR = (color_curve(_display_gamma), 1.0)
+ 
+ 
+ class CameraView(Widget):
+-  def __init__(self, name: str, stream_type: VisionStreamType):
++  def __init__(self, name: str, stream_type: VisionStreamType, follow_onroad: bool = True):
++    """follow_onroad=False skips ui_state, for apps that don't run openpilot's UI state (AGNOS setup)"""
+     super().__init__()
+     self._name = name
+     # Reuse subscribers: destroying a VisionIpcClient doesn't reclaim its msgq reader slot.
+@@ -49,9 +49,12 @@ class CameraView(Widget):
+     self.frame: VisionBuf | None = None
+     self._placeholder_color: rl.Color | None = None
+ 
+-    ui_state.add_offroad_transition_callback(self._offroad_transition)
++    if follow_onroad:
++      from openpilot.selfdrive.ui.ui_state import ui_state
++      ui_state.add_offroad_transition_callback(self._offroad_transition)
+ 
+   def _offroad_transition(self):
++    from openpilot.selfdrive.ui.ui_state import ui_state
+     # Discard queued frames from the previous drive without recreating subscribers.
+     if ui_state.is_onroad() and self.frame is not None:
+       self.frame = None
+diff --git a/openpilot/system/ui/lib/qr_scan.py b/openpilot/system/ui/lib/qr_scan.py
+index 4ba40d5..24b70ab 100644
+--- a/openpilot/system/ui/lib/qr_scan.py
++++ b/openpilot/system/ui/lib/qr_scan.py
+@@ -1,23 +1,23 @@
+-"""Camera frames and QR payload parsing for scanning setup input (Wi-Fi credentials, software URLs).
++"""QR payload parsing and the camera for scanning setup input (Wi-Fi credentials, software URLs).
+ 
+-Frame sources, picked with QR_CAMERA:
+-  unset        comma hardware: the driver camera from camerad over VisionIPC; PC: /dev/video0
+-  vipc         camerad (or webcamerad on PC) over VisionIPC
+-  /dev/videoN  a V4L2 camera, read through ffmpeg
+-  <file>       an image or video file, looped, for testing without a camera
++Frames come from camerad over VisionIPC, like the eSIM scanner. openpilot's manager runs camerad,
++but AGNOS setup runs before openpilot is installed, so setup starts the camerad bundled next to it
++(agnos-apps/camerad) while the scanner is open. CAMERAD overrides the command, e.g. on a PC:
++  CAMERAD="python -m openpilot.system.camerad.webcam.camerad"  (with DRIVER_CAM=<n>)
+ """
+ 
++import atexit
+ import os
+ import re
++import shlex
++import shutil
++import signal
+ import subprocess
+-import threading
+-import time
++import sys
+ from dataclasses import dataclass
++from pathlib import Path
+ from urllib.parse import urlparse
+ 
+-import numpy as np
+-
+-from openpilot.cereal.visionipc import VisionStreamType
+ from openpilot.common.hardware import COMMA_HARDWARE
+ from openpilot.common.swaglog import cloudlog
+ 
+@@ -105,113 +105,63 @@ def parse_software_qr(text: str) -> str | None:
+   return text
+ 
+ 
+-# ---- frame sources ----
+-
+-class CameraSource:
+-  """Latest grayscale frame of a camera. Subclasses fill self._frame from their own thread or in read()."""
+-
+-  def __init__(self):
+-    self._frame: np.ndarray | None = None
+-    self._frame_id = 0
+-    self.error: str | None = None
+-
+-  def read(self) -> tuple[int, np.ndarray | None]:
+-    """Returns (frame id, gray frame). The id increases with each new frame."""
+-    return self._frame_id, self._frame
+-
+-  def close(self):
+-    pass
++# ---- camerad ----
+ 
++def _bundled_camerad() -> str | None:
++  # agnos-apps/{setup,camerad}: setup is a symlink to the agnos-apps binary
++  path = Path(os.path.realpath(sys.argv[0])).with_name("camerad")
++  return str(path) if path.is_file() else None
+ 
+-class FfmpegCameraSource(CameraSource):
+-  """V4L2 camera or image/video file, decoded by ffmpeg to gray frames of a fixed size."""
+ 
+-  def __init__(self, src: str, width: int = 640, height: int = 480, fps: int = 15):
+-    super().__init__()
+-    self._w, self._h = width, height
+-    self._closing = False
+-    if src.startswith("/dev/video"):
+-      inp = ["-f", "v4l2", "-i", src]
+-    else:
+-      inp = ["-re", "-stream_loop", "-1", "-i", src]  # loop files, paced like a camera
+-    # keep the aspect ratio, pad to the fixed output size
+-    vf = ",".join([f"fps={fps}", f"scale={width}:{height}:force_original_aspect_ratio=decrease",
+-                   f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=white"])
+-    cmd = ["ffmpeg", "-v", "error", "-nostdin", *inp, "-vf", vf, "-pix_fmt", "gray", "-f", "rawvideo", "-"]
++def _camerad_running() -> bool:
++  for comm in Path("/proc").glob("[0-9]*/comm"):
+     try:
+-      self._proc: subprocess.Popen | None = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+-    except OSError as e:
+-      self._proc = None
+-      self.error = f"can't start ffmpeg: {e}"
++      if comm.read_text().strip() == "camerad":
++        return True
++    except OSError:
++      pass
++  return False
++
++
++class CameradProcess:
++  """Runs camerad while a scanner is open, unless one is already running."""
++
++  def __init__(self, cmd: list[str] | None = None):
++    if cmd is None:
++      env = os.getenv("CAMERAD")
++      bundled = _bundled_camerad() if COMMA_HARDWARE else None
++      cmd = shlex.split(env) if env else ([bundled] if bundled else [])
++    self._cmd = cmd
++    self._proc: subprocess.Popen | None = None
++    self._atexit_registered = False
++
++  def start(self):
++    if self._proc is not None and self._proc.poll() is None:
++      return
++    if not self._cmd:
++      cloudlog.warning("no camerad to start for the QR scanner")
+       return
+-    self._thread = threading.Thread(target=self._run, daemon=True)
+-    self._thread.start()
+-
+-  def _run(self):
+-    proc = self._proc
+-    assert proc is not None and proc.stdout is not None and proc.stderr is not None
+-    size = self._w * self._h
+-    while True:
+-      buf = proc.stdout.read(size)
+-      if len(buf) < size:
+-        break
+-      self._frame = np.frombuffer(buf, dtype=np.uint8).reshape(self._h, self._w)
+-      self._frame_id += 1
+-    if self._closing:
++    if _camerad_running():
+       return
+-    err = proc.stderr.read().decode(errors="replace").strip()
+-    self.error = err.splitlines()[-1] if err else "camera stream ended"
+-    cloudlog.warning(f"QR camera stopped: {self.error}")
++    cloudlog.info(f"starting camerad for the QR scanner: {self._cmd}")
++    try:
++      # its own session, so stop() reaches its children too. if setup dies without stopping it, camerad goes too
++      cmd = (["setpriv", "--pdeathsig", "TERM"] if shutil.which("setpriv") else []) + self._cmd
++      self._proc = subprocess.Popen(cmd, start_new_session=True)
++    except OSError:
++      cloudlog.exception("failed to start camerad")
++      return
++    if not self._atexit_registered:
++      atexit.register(self.stop)
++      self._atexit_registered = True
+ 
+-  def close(self):
++  def stop(self):
+     proc, self._proc = self._proc, None
+-    if proc is None:
++    if proc is None or proc.poll() is not None:
+       return
+-    self._closing = True
+-    if proc.poll() is None:
+-      proc.kill()
+-    proc.wait()
+-    self._thread.join(timeout=1.0)
+-    for pipe in (proc.stdout, proc.stderr):
+-      if pipe is not None:
+-        pipe.close()
+-
+-
+-class VisionIpcCameraSource(CameraSource):
+-  """Y plane of a camerad stream. camerad has to be running."""
+-
+-  CONNECT_INTERVAL_S = 0.2
+-
+-  def __init__(self, stream: VisionStreamType = VisionStreamType.VISION_STREAM_CABIN):
+-    super().__init__()
+-    from msgq.visionipc import VisionIpcClient  # only built where openpilot is
+-    self._client = VisionIpcClient("camerad", stream, conflate=True)
+-    self._last_connect = 0.0
+-
+-  def read(self) -> tuple[int, np.ndarray | None]:
+-    if not self._client.is_connected():
+-      now = time.monotonic()
+-      if now - self._last_connect < self.CONNECT_INTERVAL_S:
+-        return self._frame_id, self._frame
+-      self._last_connect = now
+-      if not self._client.connect(False) or not self._client.num_buffers:
+-        return self._frame_id, self._frame
+-    buf = self._client.recv(timeout_ms=0)
+-    if buf is not None:
+-      y = np.frombuffer(buf.data, dtype=np.uint8, count=buf.height * buf.stride).reshape(buf.height, buf.stride)
+-      self._frame = y[:, :buf.width].copy()  # the vision buffer is recycled
+-      self._frame_id += 1
+-    return self._frame_id, self._frame
+-
+-
+-def open_camera() -> CameraSource:
+-  src = os.getenv("QR_CAMERA") or ("vipc" if COMMA_HARDWARE else "/dev/video0")
+-  try:
+-    if src == "vipc":
+-      return VisionIpcCameraSource()
+-    return FfmpegCameraSource(src)
+-  except Exception as e:
+-    cloudlog.exception(f"failed to open QR camera {src}")
+-    source = CameraSource()
+-    source.error = str(e)
+-    return source
++    os.killpg(proc.pid, signal.SIGTERM)
++    try:
++      proc.wait(timeout=3)
++    except subprocess.TimeoutExpired:
++      os.killpg(proc.pid, signal.SIGKILL)
++      proc.wait()
+diff --git a/openpilot/system/ui/lib/tests/fake_qr_camerad.py b/openpilot/system/ui/lib/tests/fake_qr_camerad.py
+new file mode 100755
+index 0000000..675720d
+--- /dev/null
++++ b/openpilot/system/ui/lib/tests/fake_qr_camerad.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python3
++"""A stand-in camerad for testing QR scanning on a PC: publishes a QR code "photo" as the cabin
++camera over VisionIPC, where the real camerad would.
++
++  CAMERAD="python -m openpilot.system.ui.lib.tests.fake_qr_camerad 'WIFI:T:WPA;S:test;P:password1;;'" \\
++    python openpilot/system/ui/setup.py
++"""
++import argparse
++import time
++
++import numpy as np
++from msgq.visionipc import VisionIpcServer
++
++from openpilot.cereal.visionipc import VisionStreamType
++from openpilot.common import qrcode
++
++W, H = 1928, 1208  # the comma four cabin camera's frame size
++
++
++def qr_matrix(data: str) -> np.ndarray:
++  raw = data.encode()
++  for version in range(1, 21):
++    count_bits = 8 if version <= 9 else 16
++    if 4 + count_bits + len(raw) * 8 <= qrcode._capacity(version) * 8:
++      return qrcode._Qr(version, raw).modules
++  raise ValueError("too long")
++
++
++def camera_scene(data: str, box: int = 10, size: tuple[int, int] = (W, H), seed: int = 0) -> np.ndarray:
++  """A QR code held up somewhere in a noisy, unevenly lit gray frame."""
++  rng = np.random.default_rng(seed)
++  m = np.pad(qr_matrix(data), 4)
++  code = np.repeat(np.repeat(np.where(m, 30, 225), box, axis=0), box, axis=1)
++  w, h = size
++  img = np.full((h, w), 180.0)
++  img += np.linspace(-40, 30, w)[None, :]  # lighting gradient
++  y0, x0 = (h - code.shape[0]) // 2 + 20, (w - code.shape[1]) // 2 - 90
++  img[y0:y0 + code.shape[0], x0:x0 + code.shape[1]] = code + np.linspace(-25, 20, code.shape[1])[None, :]
++  img += rng.normal(0, 6, img.shape)
++  return np.clip(img, 0, 255).astype(np.uint8)
++
++
++def nv12(gray: np.ndarray) -> bytes:
++  h, w = gray.shape
++  return gray.tobytes() + bytes([128]) * (w * h // 2)
++
++
++def main():
++  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++  parser.add_argument("payload", help="text to put in the QR code")
++  parser.add_argument("--fps", type=float, default=20)
++  args = parser.parse_args()
++
++  frame = nv12(camera_scene(args.payload))
++  server = VisionIpcServer("camerad")
++  stream = VisionStreamType.VISION_STREAM_CABIN
++  server.create_buffers_with_sizes(stream, 4, W, H, len(frame), W, W * H)
++  server.start_listener()
++
++  frame_id = 0
++  while True:
++    ts = time.monotonic_ns()
++    server.send(stream, frame, frame_id, ts, ts)
++    frame_id += 1
++    time.sleep(1 / args.fps)
++
++
++if __name__ == "__main__":
++  main()
+diff --git a/openpilot/system/ui/lib/tests/test_qr_scan.py b/openpilot/system/ui/lib/tests/test_qr_scan.py
+index 5fe1f20..94f8f98 100644
+--- a/openpilot/system/ui/lib/tests/test_qr_scan.py
++++ b/openpilot/system/ui/lib/tests/test_qr_scan.py
+@@ -1,41 +1,16 @@
+-import shutil
+-import tempfile
++import os
++import signal
++import subprocess
++import sys
+ import time
+ import unittest
+-from pathlib import Path
+ 
+ import numpy as np
++from msgq.visionipc import VisionIpcClient
+ 
++from openpilot.cereal.visionipc import VisionStreamType
+ from openpilot.common import qrcode
+-from openpilot.system.ui.lib.qr_scan import FfmpegCameraSource, WifiCredentials, parse_software_qr, parse_wifi_qr
+-
+-
+-def qr_matrix(data: str) -> np.ndarray:
+-  raw = data.encode()
+-  for version in range(1, 21):
+-    count_bits = 8 if version <= 9 else 16
+-    if 4 + count_bits + len(raw) * 8 <= qrcode._capacity(version) * 8:
+-      return qrcode._Qr(version, raw).modules
+-  raise ValueError("too long")
+-
+-
+-def write_pgm(path: Path, gray: np.ndarray):
+-  h, w = gray.shape
+-  path.write_bytes(f"P5\n{w} {h}\n255\n".encode() + gray.astype(np.uint8).tobytes())
+-
+-
+-def camera_scene(data: str, box: int = 8, size: tuple[int, int] = (1280, 720), seed: int = 0) -> np.ndarray:
+-  """A QR code printed somewhere in a noisy, unevenly lit 720p frame."""
+-  rng = np.random.default_rng(seed)
+-  m = np.pad(qr_matrix(data), 4)
+-  code = np.repeat(np.repeat(np.where(m, 30, 225), box, axis=0), box, axis=1)
+-  w, h = size
+-  img = np.full((h, w), 180.0)
+-  img += np.linspace(-40, 30, w)[None, :]  # lighting gradient
+-  y0, x0 = (h - code.shape[0]) // 2 + 20, (w - code.shape[1]) // 2 - 90
+-  img[y0:y0 + code.shape[0], x0:x0 + code.shape[1]] = code + np.linspace(-25, 20, code.shape[1])[None, :]
+-  img += rng.normal(0, 6, img.shape)
+-  return np.clip(img, 0, 255).astype(np.uint8)
++from openpilot.system.ui.lib.qr_scan import CameradProcess, WifiCredentials, parse_software_qr, parse_wifi_qr
+ 
+ 
+ class TestParseWifi(unittest.TestCase):
+@@ -82,27 +57,25 @@ class TestParseSoftware(unittest.TestCase):
+       self.assertIsNone(parse_software_qr(text), text)
+ 
+ 
+-@unittest.skipIf(shutil.which("ffmpeg") is None, "needs ffmpeg")
+-class TestCameraPipeline(unittest.TestCase):
+-  """Frame source -> decoder -> parser, the path the setup scanner takes, with a still image as the camera."""
++class TestCameradPipeline(unittest.TestCase):
++  """CameradProcess -> VisionIPC cabin stream -> decoder -> parser: the path the setup scanner takes,
++  with a fake camerad that shows a QR code to the cabin camera."""
+ 
+-  def scan(self, data: str, **kwargs) -> str | None:
+-    with tempfile.TemporaryDirectory() as tmp:
+-      path = Path(tmp) / "scene.pgm"
+-      write_pgm(path, camera_scene(data, **kwargs))
+-      source = FfmpegCameraSource(str(path))
+-      try:
+-        deadline = time.monotonic() + 10
+-        while time.monotonic() < deadline:
+-          _, frame = source.read()
+-          if frame is not None:
+-            self.assertEqual(frame.shape, (480, 640))
+-            return qrcode.decode(frame)
+-          self.assertIsNone(source.error)
+-          time.sleep(0.05)
+-        self.fail("no frame from ffmpeg")
+-      finally:
+-        source.close()
++  def scan(self, payload: str) -> str | None:
++    camerad = CameradProcess([sys.executable, "-m", "openpilot.system.ui.lib.tests.fake_qr_camerad", payload])
++    client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_CABIN, True)
++    camerad.start()
++    try:
++      deadline = time.monotonic() + 15
++      while not client.connect(False):
++        self.assertLess(time.monotonic(), deadline, "camerad didn't come up")
++        time.sleep(0.1)
++      buf = client.recv()
++      self.assertIsNotNone(buf)
++      y = np.frombuffer(buf.data, dtype=np.uint8, count=buf.height * buf.stride).reshape(buf.height, buf.stride)
++      return qrcode.decode(y[:, :buf.width].copy())
++    finally:
++      camerad.stop()
+ 
+   def test_wifi(self):
+     payload = "WIFI:T:WPA;S:comma-test;P:hunter2hunter2;;"
+@@ -116,16 +89,38 @@ class TestCameraPipeline(unittest.TestCase):
+     self.assertEqual(decoded, payload)
+     self.assertEqual(parse_software_qr(decoded), payload)
+ 
+-  def test_missing_file_reports_error(self):
+-    source = FfmpegCameraSource("/nonexistent/camera.png")
+-    try:
+-      deadline = time.monotonic() + 10
+-      while source.error is None and time.monotonic() < deadline:
+-        time.sleep(0.05)
+-      self.assertIsNotNone(source.error)
+-      self.assertIsNone(source.read()[1])
+-    finally:
+-      source.close()
++
++class TestCameradProcess(unittest.TestCase):
++  def test_stop_kills_process_group(self):
++    camerad = CameradProcess(["sh", "-c", "sleep 60 & sleep 60"])
++    camerad.start()
++    proc = camerad._proc
++    assert proc is not None
++    camerad.stop()
++    self.assertIsNotNone(proc.poll())
++    with self.assertRaises(ProcessLookupError):
++      os.killpg(proc.pid, 0)  # the backgrounded child is gone too
++
++  def test_camerad_dies_with_setup(self):
++    # setup crashing (no atexit, no stop()) must not leave camerad holding the camera
++    code = "\n".join(["import os", "from openpilot.system.ui.lib.qr_scan import CameradProcess",
++                      "c = CameradProcess(['sleep', '60'])", "c.start()", "print(c._proc.pid, flush=True)", "os._exit(1)"])
++    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=False)
++    pid = int(out.stdout.split()[0])
++    deadline = time.monotonic() + 5
++    while time.monotonic() < deadline:
++      try:
++        os.kill(pid, 0)
++      except ProcessLookupError:
++        return
++      time.sleep(0.05)
++    os.killpg(pid, signal.SIGKILL)
++    self.fail("camerad outlived setup")
++
++  def test_no_command(self):
++    camerad = CameradProcess([])
++    camerad.start()  # logs and does nothing
++    camerad.stop()
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/openpilot/system/ui/mici_setup.py b/openpilot/system/ui/mici_setup.py
+index 4209d31..b4cc2a2 100755
+--- a/openpilot/system/ui/mici_setup.py
++++ b/openpilot/system/ui/mici_setup.py
+@@ -12,6 +12,7 @@ from collections.abc import Callable
+ import raylib_nb as rl
+ 
+ from openpilot.cereal import log
++from openpilot.cereal.visionipc import VisionStreamType
+ from openpilot.common.filter_simple import BounceFilter
+ from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE
+ from openpilot.common.realtime import config_realtime_process, set_core_affinity
+@@ -19,7 +20,7 @@ from openpilot.common.swaglog import cloudlog
+ from openpilot.common.time_helpers import system_time_valid
+ from openpilot.common.utils import run_cmd
+ from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
+-from openpilot.system.ui.lib.qr_scan import WifiCredentials, parse_software_qr, parse_wifi_qr
++from openpilot.system.ui.lib.qr_scan import CameradProcess, WifiCredentials, parse_software_qr, parse_wifi_qr
+ from openpilot.system.ui.lib.wifi_manager import WifiManager, ConnectStatus
+ from openpilot.system.ui.widgets import Widget
+ from openpilot.system.ui.widgets.nav_widget import NavWidget
+@@ -30,7 +31,8 @@ from openpilot.selfdrive.ui.mici.layouts.settings.network import WifiNetworkButt
+ from openpilot.selfdrive.ui.mici.layouts.settings.network.wifi_ui import WifiUIMici
+ from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog, BigConfirmationCircleButton
+ from openpilot.selfdrive.ui.mici.widgets.button import BigButton, GreyBigButton, BigPillButton
+-from openpilot.selfdrive.ui.mici.widgets.qr_scanner import QRScanDialog
++from openpilot.selfdrive.ui.mici.widgets.qr_scanner import QRScannerDialog
++from openpilot.selfdrive.ui.onroad.cameraview import CameraView
+ 
+ NetworkType = log.DeviceState.NetworkType
+ 
+@@ -102,6 +104,36 @@ class NetworkConnectivityMonitor:
+         break
+ 
+ 
++class SetupCameraView(CameraView):
++  """The cabin camera without openpilot's UI state, zoomed like the eSIM scanner's"""
++  ZOOM = 1.5
++
++  def __init__(self):
++    super().__init__("camerad", VisionStreamType.VISION_STREAM_CABIN, follow_onroad=False)
++
++  def _calc_frame_matrix(self, rect: rl.Rectangle):
++    base = super()._calc_frame_matrix(rect)
++    base[0, 0] *= self.ZOOM
++    base[1, 1] *= self.ZOOM
++    return base
++
++
++class SetupQRScannerDialog[T](QRScannerDialog[T]):
++  """The eSIM scanner, with camerad started by setup since openpilot's manager isn't running"""
++
++  def __init__(self, parse: Callable[[str], T | None], on_qr_detected: Callable[[T], None], hint: str, invalid_hint: str):
++    super().__init__(SetupCameraView(), parse, on_qr_detected, hint, invalid_hint)
++    self._camerad = CameradProcess()
++
++  def show_event(self):
++    super().show_event()
++    self._camerad.start()
++
++  def hide_event(self):
++    super().hide_event()
++    self._camerad.stop()
++
++
+ class StartPage(Widget):
+   def __init__(self):
+     super().__init__()
+@@ -292,6 +324,7 @@ class NetworkSetupPageBase(NavScroller):
+ 
+     self._scan_wifi_button = BigButton("scan wi-fi\nQR code", "", gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64))
+     self._scan_wifi_button.set_click_callback(self._push_wifi_scanner)
++    self._wifi_scanner: SetupQRScannerDialog[WifiCredentials] | None = None
+ 
+     self._prev_has_internet = False
+     self._prev_wifi_connected = False
+@@ -321,8 +354,10 @@ class NetworkSetupPageBase(NavScroller):
+     gui_app.add_nav_stack_tick(self._nav_stack_tick)
+ 
+   def _push_wifi_scanner(self):
+-    gui_app.push_widget(QRScanDialog("point at a wi-fi QR code", "not a wi-fi QR code",
+-                                     parse_wifi_qr, self._connect_scanned_wifi))
++    if self._wifi_scanner is None:  # camera clients hold msgq reader slots, so make one and reuse it
++      self._wifi_scanner = SetupQRScannerDialog(parse_wifi_qr, self._connect_scanned_wifi,
++                                                "hold wi-fi QR code to camera", "not a wi-fi QR code")
++    gui_app.push_widget(self._wifi_scanner)
+ 
+   def _connect_scanned_wifi(self, creds: WifiCredentials):
+     cloudlog.info(f"connecting to scanned wi-fi network {creds.ssid!r} ({creds.security}, hidden={creds.hidden})")
+@@ -449,6 +484,7 @@ class Setup(Widget):
+ 
+     self._custom_software_warning_page = CustomSoftwareWarningPage(lambda: self._push_network_setup(True), self._pop_to_software_selection)
+ 
++    self._software_scanner: SetupQRScannerDialog[str] | None = None
+     self._custom_software_source_page = CustomSoftwareSourcePage(self._push_software_scanner, self._push_software_keyboard)
+ 
+     self._downloading_page = DownloadingPage()
+@@ -486,8 +522,10 @@ class Setup(Widget):
+       gui_app.push_widget(self._custom_software_source_page)
+ 
+   def _push_software_scanner(self):
+-    gui_app.push_widget(QRScanDialog("point at a software QR code", "not a software URL",
+-                                     parse_software_qr, self._download))
++    if self._software_scanner is None:
++      self._software_scanner = SetupQRScannerDialog(parse_software_qr, self._download,
++                                                    "hold software QR code to camera", "not a software URL")
++    gui_app.push_widget(self._software_scanner)
+ 
+   def _push_software_keyboard(self):
+     def handle_keyboard_result(text):
+diff --git a/tools/release/pack.sh b/tools/release/pack.sh
+index 5a46e6a..7dcc239 100755
+--- a/tools/release/pack.sh
++++ b/tools/release/pack.sh
+@@ -9,6 +9,17 @@ APPS="setup reset updater"
+ 
+ ROOT=$(realpath "$(dirname "$0")/../..")
+ 
++# setup's QR scanner reads the cabin camera over VisionIPC, from a camerad it starts itself
++# (openpilot isn't installed yet). both come from openpilot's scons build
++MSGQ_EXTS=("$ROOT"/msgq_repo/msgq/_ipc.*so "$ROOT"/msgq_repo/msgq/visionipc/_visionipc.*so)
++for ext in "${MSGQ_EXTS[@]}"; do
++  if [ ! -f "$ext" ]; then
++    echo "msgq isn't built, run scons first" >&2
++    exit 1
++  fi
++done
++CAMERAD="$ROOT/openpilot/system/camerad/camerad"  # only built on comma devices
++
+ # openpilot's deps from uv.lock, without the submodules (tinygrad, msgq, ...)
+ VENV=${XDG_CACHE_HOME:-$HOME/.cache}/openpilot-pack/venv
+ export UV_PROJECT_ENVIRONMENT="$VENV"
+@@ -27,8 +38,10 @@ tar -h -C "$ROOT" -cf - --exclude=__pycache__ --exclude='*.so' --exclude=openpil
+   --exclude=openpilot/selfdrive/assets/training --exclude=openpilot/selfdrive/modeld/models \
+   --exclude=openpilot/common/hardware/comma/updater \
+   openpilot opendbc_repo/opendbc | tar -C "$SRC" -xf -
++# msgq with its compiled extensions
++tar -C "$ROOT" -cf - --exclude=__pycache__ --exclude=tests msgq_repo/msgq | tar -C "$SRC" -xf -
+ cd "$SRC"
+-export PYTHONPATH="$SRC:$SRC/opendbc_repo"
++export PYTHONPATH="$SRC:$SRC/opendbc_repo:$SRC/msgq_repo"
+ 
+ # raylib picks its backend at runtime. the comma one is only in arm64 wheels
+ RAYLIB=$(python -c "import importlib.util, os; print(os.path.dirname(importlib.util.find_spec('raylib_nb').origin))")
+@@ -64,6 +77,11 @@ rm -rf "$DIST"
+ mv "$SRC/build/setup.dist" "$DIST"
+ mv "$DIST/agnos-apps.bin" "$DIST/agnos-apps"
+ cp "$SRC/build/agnos-apps" "$OUT_DIR/updater"
++if [ -f "$CAMERAD" ]; then
++  cp "$CAMERAD" "$DIST/camerad"
++else
++  echo "warning: no camerad build, setup's QR scanner will have no camera" >&2
++fi
+ # debug symbols are most of the libraries' size
+ find "$DIST" -name '*.so*' -type f -exec strip --strip-unneeded {} +
+ 

@@ -1,0 +1,155 @@
+From 6209ad9b0789a4c47b5c872f8465ea874ab0616e Mon Sep 17 00:00:00 2001
+From: Taco <wangziqi2002vip@163.com>
+Date: Wed, 16 Dec 2026 03:05:36 -0500
+Subject: [PATCH 4/5] qrcode: decode Google Pixel's stylized Share Wi-Fi codes
+
+Pixel draws dark modules as dots and pills smaller than the module, with
+faint dots on light ones. Seen by the cabin camera at ~4 px per module,
+blurred, their centers alone don't separate dark from light: the binary
+sampling needed 5-8 px per module. When it fails, the decoder now also
+samples each module by its darkest point within a quarter module of the
+center, against one Otsu threshold for the code. Pixel codes then decode
+from 3 px per module, like standard ones; standard codes take the same
+path as before.
+
+test_stylized: a synthetic Pixel-style code at 3 px per module, which
+the previous decoder fails.
+---
+ openpilot/common/qrcode.py            | 52 ++++++++++++++++++++++++---
+ openpilot/common/tests/test_qrcode.py | 28 +++++++++++++++
+ openpilot/system/ui/lib/qr_scan.py    |  3 +-
+ 3 files changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/openpilot/common/qrcode.py b/openpilot/common/qrcode.py
+index f4cdd03..f7aba9f 100644
+--- a/openpilot/common/qrcode.py
++++ b/openpilot/common/qrcode.py
+@@ -701,7 +701,9 @@ def _locate_alignment(binary: np.ndarray, H: np.ndarray, center: float, module:
+   return None
+ 
+ 
+-def _sample(binary: np.ndarray, tl: np.ndarray, tr: np.ndarray, bl: np.ndarray, module: float, dim: int, use_alignment: bool) -> np.ndarray:
++def _module_centers(binary: np.ndarray, tl: np.ndarray, tr: np.ndarray, bl: np.ndarray, module: float, dim: int,
++                    use_alignment: bool) -> np.ndarray:
++  """Image positions (dim * dim, 2) of the module centers, row by row."""
+   src = np.array([(3.5, 3.5), (dim - 3.5, 3.5), (3.5, dim - 3.5), (dim - 3.5, dim - 3.5)])
+   dst = np.array([tl, tr, bl, tr + bl - tl])
+   H = _perspective(src, dst)
+@@ -717,9 +719,43 @@ def _sample(binary: np.ndarray, tl: np.ndarray, tr: np.ndarray, bl: np.ndarray,
+   h, w = binary.shape
+   if (xy < 0).any() or (xy[:, 0] >= w).any() or (xy[:, 1] >= h).any():
+     raise QRError("code extends outside image")
++  return pts
++
++
++def _sample(binary: np.ndarray, pts: np.ndarray, dim: int) -> np.ndarray:
++  xy = np.rint(pts).astype(int)
+   return binary[xy[:, 1], xy[:, 0]].reshape(dim, dim)
+ 
+ 
++def _bilinear(gray: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
++  h, w = gray.shape
++  x, y = np.clip(x, 0, w - 1.001), np.clip(y, 0, h - 1.001)
++  x0, y0 = x.astype(int), y.astype(int)
++  fx, fy = x - x0, y - y0
++  g = gray.astype(np.float32)
++  return (g[y0, x0] * (1 - fx) * (1 - fy) + g[y0, x0 + 1] * fx * (1 - fy) +
++          g[y0 + 1, x0] * (1 - fx) * fy + g[y0 + 1, x0 + 1] * fx * fy)
++
++
++def _otsu(values: np.ndarray) -> float:
++  hist = np.bincount(np.clip(values, 0, 255).astype(np.uint8), minlength=256).astype(float)
++  levels = np.arange(256)
++  n0, s0 = np.cumsum(hist), np.cumsum(hist * levels)
++  n1, s1 = n0[-1] - n0, s0[-1] - s0
++  with np.errstate(divide="ignore", invalid="ignore"):
++    between = n0 * n1 * (s0 / n0 - s1 / n1) ** 2
++  return float(np.argmax(np.nan_to_num(between)))
++
++
++def _sample_darkest(gray: np.ndarray, pts: np.ndarray, module: float, dim: int) -> np.ndarray:
++  """Each module by the darkest point within a quarter module of its center, against one threshold for the
++  whole code. Stylized codes (Google Pixel's Share Wi-Fi) draw dark modules as dots and pills smaller than
++  the module, with faint dots on light ones: blurred by a camera, their centers alone don't separate."""
++  r = 0.25 * module
++  vals = np.min([_bilinear(gray, pts[:, 0] + dx, pts[:, 1] + dy) for dx in (-r, 0, r) for dy in (-r, 0, r)], axis=0)
++  return (vals <= _otsu(vals)).reshape(dim, dim)
++
++
+ def decode(gray: np.ndarray) -> str | None:
+   """Decodes the QR code in a 2D uint8 grayscale image. Modules need to be at least 2 px.
+   Returns None if nothing could be decoded."""
+@@ -738,10 +774,16 @@ def decode(gray: np.ndarray) -> str | None:
+     d = (np.linalg.norm(tr - tl) + np.linalg.norm(bl - tl)) / 2
+     dim = int(round((d / module + 7 - 17) / 4)) * 4 + 17
+     dims = [cand for cand in (dim, dim - 4, dim + 4) if 21 <= cand <= 177]
+-    for cand, use_alignment, transpose in itertools.product(dims, (True, False), (False, True)):
++    # the binary sampling first; the darkest-point one only when that fails
++    for darkest, cand, use_alignment in itertools.product((False, True), dims, (True, False)):
+       try:
+-        m = _sample(binary, tl, tr, bl, module, cand, use_alignment)
+-        return decode_matrix(m.T if transpose else m)
++        pts = _module_centers(binary, tl, tr, bl, module, cand, use_alignment)
+       except QRError:
+-        pass
++        continue
++      m = _sample_darkest(gray, pts, module, cand) if darkest else _sample(binary, pts, cand)
++      for transpose in (False, True):
++        try:
++          return decode_matrix(m.T if transpose else m)
++        except QRError:
++          pass
+   return None
+diff --git a/openpilot/common/tests/test_qrcode.py b/openpilot/common/tests/test_qrcode.py
+index bc664d2..0d04f30 100644
+--- a/openpilot/common/tests/test_qrcode.py
++++ b/openpilot/common/tests/test_qrcode.py
+@@ -156,6 +156,34 @@ class TestQRCode(OpenpilotTestCase):
+     _, img = make(LPA)
+     assert qr.decode(img[:, ::-1]) == LPA
+ 
++  def test_stylized(self):
++    """Google Pixel's default Share Wi-Fi style: ring-and-dot finders, dark modules as dots smaller than the
++    module, faint dots on light modules, on a light card, then seen at 3 px per module and blurred by a camera.
++    Its module centers alone don't separate dark from light: the binary sampling alone fails these."""
++    matrix, _ = make(LPA)
++    dim, px = matrix.shape[0], 12  # drawn at 12 px per module, then shrunk to 3
++    size = (dim + 8) * px
++    yy, xx = (np.mgrid[0:size, 0:size] + 0.5) / px - 4  # module coordinates
++    img = np.full((size, size), 235.0)
++    in_finder = np.zeros((size, size), dtype=bool)
++    for cx, cy in [(3.5, 3.5), (dim - 3.5, 3.5), (3.5, dim - 3.5)]:
++      r = np.hypot(xx - cx, yy - cy)
++      in_finder |= np.maximum(abs(xx - cx), abs(yy - cy)) < 3.5
++      img[(r > 2.9) & (r < 3.5)] = 95  # thin ring
++      img[r < 1.6] = 95  # dot, inside a wide gap
++    row, col = np.clip(yy.astype(int), 0, dim - 1), np.clip(xx.astype(int), 0, dim - 1)
++    inside = (xx >= 0) & (xx < dim) & (yy >= 0) & (yy < dim) & ~in_finder
++    d = np.hypot(xx - col - 0.5, yy - row - 0.5)
++    dark = matrix[row, col]
++    img[inside & dark & (d < 0.3)] = 95
++    img[inside & ~dark & (d < 0.18)] = 205
++    small = img.reshape(size // 4, 4, size // 4, 4).mean(axis=(1, 3))
++    for _ in range(2):  # camera blur
++      small = (small + np.roll(small, 1, 0) + np.roll(small, 1, 1) + np.roll(small, (1, 1), (0, 1))) / 4
++    for seed in range(3):
++      noise = np.random.default_rng(seed).normal(0, 4, small.shape)
++      assert qr.decode(np.clip(small * 0.6 + 40 + noise, 0, 255).astype(np.uint8)) == LPA
++
+   def test_perspective_and_noise(self):
+     _, img = make(LPA, box=10, border=8)
+     h, w = img.shape
+diff --git a/openpilot/system/ui/lib/qr_scan.py b/openpilot/system/ui/lib/qr_scan.py
+index 46833f7..ffb5210 100644
+--- a/openpilot/system/ui/lib/qr_scan.py
++++ b/openpilot/system/ui/lib/qr_scan.py
+@@ -8,7 +8,8 @@ but AGNOS setup runs before openpilot is installed, so setup starts the camerad
+ Phones show Wi-Fi codes differently (tested on a comma four, AGNOS 20.8):
+   Motorola        a standard square QR code: decodes within a fraction of a second
+   Google Pixel    its default Share Wi-Fi code is stylized: ring-and-dot finders, dot and pill modules
+-                  on a rounded card. common/qrcode.py finds its finders, but doesn't decode it yet
++                  on a rounded card. common/qrcode.py retries such codes with looser finders and
++                  darkest-point module sampling: it needs about 3 px per module, like a standard code
+ """
+ 
+ import atexit

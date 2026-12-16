@@ -1,0 +1,246 @@
+From d92ec1c3910a442a83291e4f0f27990c388d44af Mon Sep 17 00:00:00 2001
+From: Taco <wangziqi2002vip@163.com>
+Date: Wed, 16 Dec 2026 02:28:55 -0500
+Subject: [PATCH 3/5] setup: fix stale frame on scanner reopen, find stylized
+ finders
+
+- reopening a QR scanner showed (and scanned) the last frame of the
+  previous camerad until the new one sent its first frame: a VisionIPC
+  client only notices a new server then. The scanner now discards frames
+  on show and ignores scans started before it (CameraView.discard_frames,
+  shared with the offroad transition). Also affects eSIM.
+- qrcode: when no standard finder triple is found, retry matching
+  (ring + gap):center:(gap + ring) = 2:3:2, for Google Pixel's default
+  Share Wi-Fi code (thin ring, wide gap). Its dot/pill modules still
+  don't decode; Motorola's standard codes decode quickly.
+- pack.sh: use clang by name where it exists, AGNOS's cc made nuitka
+  fall back to C++ mode
+- fake_qr_camerad: --startup-delay, like camerad's sensor init
+---
+ openpilot/common/qrcode.py                    | 44 ++++++++++++-------
+ .../selfdrive/ui/mici/widgets/qr_scanner.py   | 15 +++++--
+ openpilot/selfdrive/ui/onroad/cameraview.py   | 17 ++++---
+ openpilot/system/ui/lib/qr_scan.py            |  5 +++
+ .../system/ui/lib/tests/fake_qr_camerad.py    |  2 +
+ tools/release/pack.sh                         |  5 +++
+ 6 files changed, 63 insertions(+), 25 deletions(-)
+
+diff --git a/openpilot/common/qrcode.py b/openpilot/common/qrcode.py
+index 13e05c2..f4cdd03 100644
+--- a/openpilot/common/qrcode.py
++++ b/openpilot/common/qrcode.py
+@@ -539,9 +539,12 @@ def _binarize(gray: np.ndarray) -> np.ndarray:
+ 
+ 
+ class _Runs:
+-  """Run-length table of a padded, flattened binary image with a per-pixel run index."""
++  """Run-length table of a padded, flattened binary image with a per-pixel run index.
++  merged: match a 5-run finder by (ring + gap):center:(gap + ring) = 2:3:2, for stylized codes
++  (Google Pixel's default Share Wi-Fi code) that draw finders as a thin ring with a wide gap around a dot."""
+ 
+-  def __init__(self, padded: np.ndarray):
++  def __init__(self, padded: np.ndarray, merged: bool = False):
++    self.merged = merged
+     self.flat = padded.ravel()
+     self.lines, self.stride = padded.shape
+     change = self.flat[1:] != self.flat[:-1]
+@@ -553,8 +556,11 @@ class _Runs:
+     return np.searchsorted(self.starts, line * self.stride + pos + 1, side="right") - 1
+ 
+   @staticmethod
+-  def _match(lengths: list[np.ndarray], ratios: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
++  def _match(lengths: list[np.ndarray], ratios: tuple[int, ...], merged: bool = False) -> tuple[np.ndarray, np.ndarray]:
+     """Checks windows of runs against the ratios, given the length of each run. Returns (ok, module size)."""
++    if merged and len(ratios) == 5:
++      lengths = [lengths[0] + lengths[1], lengths[2], lengths[3] + lengths[4]]
++      ratios = (ratios[0] + ratios[1], ratios[2], ratios[3] + ratios[4])
+     S = sum(ratios)
+     total = sum(lengths[1:], start=lengths[0])
+     ok = total >= 2 * S  # modules need to be at least 2 px
+@@ -568,7 +574,7 @@ class _Runs:
+     N = len(self.lengths) - n + 1
+     if N <= 0:
+       return np.zeros(0, dtype=int)
+-    ok, _ = self._match([self.lengths[k:N + k] for k in range(n)], ratios)
++    ok, _ = self._match([self.lengths[k:N + k] for k in range(n)], ratios, self.merged)
+     ok &= self.flat[self.starts[:N]]
+     first = np.flatnonzero(ok)
+     return first[self.starts[first] // self.stride == self.starts[first + n - 1] // self.stride]
+@@ -578,18 +584,18 @@ class _Runs:
+     n, half = len(ratios), len(ratios) // 2
+     ok = (first >= 0) & (first + n <= len(self.starts))
+     idx = np.clip(first[:, None] + np.arange(n), 0, len(self.starts) - 1)
+-    matched, module = self._match([self.lengths[idx[:, k]] for k in range(n)], ratios)
++    matched, module = self._match([self.lengths[idx[:, k]] for k in range(n)], ratios, self.merged)
+     ok &= matched & self.flat[self.starts[idx[:, 0]]]
+     ok &= self.starts[idx[:, 0]] // self.stride == self.starts[idx[:, -1]] // self.stride
+     center = self.starts[idx[:, half]] % self.stride - 1 + self.lengths[idx[:, half]] / 2
+     return ok, center, module
+ 
+ 
+-def _find_patterns(binary: np.ndarray, ratios: tuple[int, ...]) -> list[tuple[float, float, float]]:
++def _find_patterns(binary: np.ndarray, ratios: tuple[int, ...], merged: bool = False) -> list[tuple[float, float, float]]:
+   """Finds dark/light run patterns with the given module ratios. Returns (x, y, module size)."""
+   half = len(ratios) // 2
+   step = 2  # the center rows of a 2 px finder pattern still get scanned twice
+-  rows_t = _Runs(np.pad(binary[::step], ((0, 0), (1, 1))))
++  rows_t = _Runs(np.pad(binary[::step], ((0, 0), (1, 1))), merged)
+   first = rows_t.scan(ratios)
+   if len(first) == 0:
+     return []
+@@ -598,7 +604,7 @@ def _find_patterns(binary: np.ndarray, ratios: tuple[int, ...]) -> list[tuple[fl
+ 
+   xi = cx.astype(int)
+   xs, col = np.unique(xi, return_inverse=True)
+-  cols_t = _Runs(np.pad(binary[:, xs].T, ((0, 0), (1, 1))))
++  cols_t = _Runs(np.pad(binary[:, xs].T, ((0, 0), (1, 1))), merged)
+   ok, cy, vmod = cols_t.check(cols_t.run_at(col, row) - half, ratios)
+   ok &= (0.5 <= vmod / hmod) & (vmod / hmod <= 2)
+   line = np.clip(np.rint(cy / step), 0, rows_t.lines - 1).astype(int)
+@@ -719,17 +725,23 @@ def decode(gray: np.ndarray) -> str | None:
+   Returns None if nothing could be decoded."""
+   try:
+     binary = _binarize(gray)
+-    tl, tr, bl, module = _pick_finders(_find_patterns(binary, (1, 1, 3, 1, 1)))
+   except QRError:
+     return None
+ 
+-  d = (np.linalg.norm(tr - tl) + np.linalg.norm(bl - tl)) / 2
+-  dim = int(round((d / module + 7 - 17) / 4)) * 4 + 17
+-  dims = [cand for cand in (dim, dim - 4, dim + 4) if 21 <= cand <= 177]
+-  for cand, use_alignment, transpose in itertools.product(dims, (True, False), (False, True)):
++  # standard finders first; then the looser stylized match, which only runs when that fails
++  for merged in (False, True):
+     try:
+-      m = _sample(binary, tl, tr, bl, module, cand, use_alignment)
+-      return decode_matrix(m.T if transpose else m)
++      tl, tr, bl, module = _pick_finders(_find_patterns(binary, (1, 1, 3, 1, 1), merged))
+     except QRError:
+-      pass
++      continue
++
++    d = (np.linalg.norm(tr - tl) + np.linalg.norm(bl - tl)) / 2
++    dim = int(round((d / module + 7 - 17) / 4)) * 4 + 17
++    dims = [cand for cand in (dim, dim - 4, dim + 4) if 21 <= cand <= 177]
++    for cand, use_alignment, transpose in itertools.product(dims, (True, False), (False, True)):
++      try:
++        m = _sample(binary, tl, tr, bl, module, cand, use_alignment)
++        return decode_matrix(m.T if transpose else m)
++      except QRError:
++        pass
+   return None
+diff --git a/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py b/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
+index eda0004..33c24c6 100644
+--- a/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
++++ b/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
+@@ -34,12 +34,19 @@ class QRScannerDialog[T](NavWidget):
+     self._invalid_code_until = 0.0
+     self._scan_thread: threading.Thread | None = None
+     self._scan_result: str | None = None
++    self._scan_generation = 0  # scans started before the last show_event are stale
+     self.set_rect(rl.Rectangle(0, 0, gui_app.width, gui_app.height))
+ 
+   def show_event(self):
+     super().show_event()
+     self._detected = False
+     self._invalid_code_until = 0.0
++    self._last_scan_time = 0.0
++    # neither show nor scan the frame left over from the last time the scanner was open
++    self._camera_view.discard_frames()
++    self._scan_generation += 1
++    self._scan_thread = None
++    self._scan_result = None
+ 
+   def __del__(self):
+     self._camera_view.close()
+@@ -73,11 +80,13 @@ class QRScannerDialog[T](NavWidget):
+     frame = self._camera_view.frame
+     y = np.frombuffer(frame.data, dtype=np.uint8, count=frame.height * frame.stride).reshape(frame.height, frame.stride)
+     gray = y[:, :frame.width].copy()  # the vision buffer is recycled under the scan thread
+-    self._scan_thread = threading.Thread(target=self._scan, args=(gray,), daemon=True)
++    self._scan_thread = threading.Thread(target=self._scan, args=(gray, self._scan_generation), daemon=True)
+     self._scan_thread.start()
+ 
+-  def _scan(self, gray: np.ndarray):
+-    self._scan_result = qrcode.decode(gray)
++  def _scan(self, gray: np.ndarray, generation: int):
++    result = qrcode.decode(gray)
++    if generation == self._scan_generation:
++      self._scan_result = result
+ 
+   def _render(self, rect):
+     rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
+diff --git a/openpilot/selfdrive/ui/onroad/cameraview.py b/openpilot/selfdrive/ui/onroad/cameraview.py
+index 2b22a02..848b592 100644
+--- a/openpilot/selfdrive/ui/onroad/cameraview.py
++++ b/openpilot/selfdrive/ui/onroad/cameraview.py
+@@ -57,12 +57,17 @@ class CameraView(Widget):
+     from openpilot.selfdrive.ui.ui_state import ui_state
+     # Discard queued frames from the previous drive without recreating subscribers.
+     if ui_state.is_onroad() and self.frame is not None:
+-      self.frame = None
+-      for client in self._clients.values():
+-        client.recv(timeout_ms=0)
+-      self._target_client = None
+-      self._target_stream_type = None
+-      self._switching = False
++      self.discard_frames()
++
++  def discard_frames(self) -> None:
++    """Drop the last frame and anything queued, e.g. before camerad restarts: a client only notices a new
++    camerad on its first frame, so until then the old buffer would keep being shown."""
++    self.frame = None
++    for client in self._clients.values():
++      client.recv(timeout_ms=0)
++    self._target_client = None
++    self._target_stream_type = None
++    self._switching = False
+ 
+   def _set_placeholder_color(self, color: rl.Color):
+     """Set a placeholder color to be drawn when no frame is available."""
+diff --git a/openpilot/system/ui/lib/qr_scan.py b/openpilot/system/ui/lib/qr_scan.py
+index 24b70ab..46833f7 100644
+--- a/openpilot/system/ui/lib/qr_scan.py
++++ b/openpilot/system/ui/lib/qr_scan.py
+@@ -4,6 +4,11 @@ Frames come from camerad over VisionIPC, like the eSIM scanner. openpilot's mana
+ but AGNOS setup runs before openpilot is installed, so setup starts the camerad bundled next to it
+ (agnos-apps/camerad) while the scanner is open. CAMERAD overrides the command, e.g. on a PC:
+   CAMERAD="python -m openpilot.system.camerad.webcam.camerad"  (with DRIVER_CAM=<n>)
++
++Phones show Wi-Fi codes differently (tested on a comma four, AGNOS 20.8):
++  Motorola        a standard square QR code: decodes within a fraction of a second
++  Google Pixel    its default Share Wi-Fi code is stylized: ring-and-dot finders, dot and pill modules
++                  on a rounded card. common/qrcode.py finds its finders, but doesn't decode it yet
+ """
+ 
+ import atexit
+diff --git a/openpilot/system/ui/lib/tests/fake_qr_camerad.py b/openpilot/system/ui/lib/tests/fake_qr_camerad.py
+index 675720d..0112ad7 100755
+--- a/openpilot/system/ui/lib/tests/fake_qr_camerad.py
++++ b/openpilot/system/ui/lib/tests/fake_qr_camerad.py
+@@ -49,7 +49,9 @@ def main():
+   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+   parser.add_argument("payload", help="text to put in the QR code")
+   parser.add_argument("--fps", type=float, default=20)
++  parser.add_argument("--startup-delay", type=float, default=0.0, help="seconds before the first frame, like camerad's sensor init")
+   args = parser.parse_args()
++  time.sleep(args.startup_delay)
+ 
+   frame = nv12(camera_scene(args.payload))
+   server = VisionIpcServer("camerad")
+diff --git a/tools/release/pack.sh b/tools/release/pack.sh
+index 7dcc239..bd8cc29 100755
+--- a/tools/release/pack.sh
++++ b/tools/release/pack.sh
+@@ -61,6 +61,11 @@ for ext in png ttf otf fnt json capnp mo po; do
+   DATA+=("--include-package-data=openpilot:*.$ext" "--include-package-data=opendbc.car:*.$ext")
+ done
+ 
++# AGNOS's cc is clang, but nuitka only recognizes it by name: as "cc" it falls back to C++ mode, which fails
++if [ -z "${CC:-}" ] && command -v clang > /dev/null; then
++  export CC=clang
++fi
++
+ # nuitka's zstd takes ~1GB per job, and comma devices have ~4GB
+ JOBS=$(awk -v cpus="$(nproc)" '/MemAvailable/ { jobs = int($2 / 1500000); print (jobs < 1 ? 1 : (jobs > cpus ? cpus : jobs)) }' /proc/meminfo)
+ 

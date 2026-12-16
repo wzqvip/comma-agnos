@@ -1,0 +1,210 @@
+From f6006db47cd561e8234e816925cdb5b60a1add87 Mon Sep 17 00:00:00 2001
+From: Taco <wangziqi2002vip@163.com>
+Date: Wed, 16 Dec 2026 03:55:59 -0500
+Subject: [PATCH 5/5] setup: install GitHub branch links through
+ installer.comma.ai
+
+A scanned or typed github.com/<owner>/<repo>/tree/<branch> link
+downloaded the GitHub page and failed with "No custom software found".
+
+installer.comma.ai/<owner>/<branch> always clones
+github.com/<owner>/openpilot. Forks renamed from openpilot keep that name
+as a redirect (sunnypilot/sunnypilot, FrogAi/FrogPilot,
+dragonpilot/dragonpilot), so setup follows it and, if it leads to the
+linked repo, installs installer.comma.ai/<owner>/<branch>. Otherwise it
+says the repo can't be installed that way, or that the link has no
+branch. Whether the branch supports the device stays the installer's
+call (409).
+---
+ openpilot/system/ui/lib/qr_scan.py            | 59 +++++++++++++++++++
+ openpilot/system/ui/lib/tests/test_qr_scan.py | 55 ++++++++++++++++-
+ openpilot/system/ui/mici_setup.py             | 13 +++-
+ 3 files changed, 125 insertions(+), 2 deletions(-)
+
+diff --git a/openpilot/system/ui/lib/qr_scan.py b/openpilot/system/ui/lib/qr_scan.py
+index ffb5210..f867532 100644
+--- a/openpilot/system/ui/lib/qr_scan.py
++++ b/openpilot/system/ui/lib/qr_scan.py
+@@ -20,6 +20,8 @@ import shutil
+ import signal
+ import subprocess
+ import sys
++import urllib.error
++import urllib.request
+ from dataclasses import dataclass
+ from pathlib import Path
+ from urllib.parse import urlparse
+@@ -111,6 +113,63 @@ def parse_software_qr(text: str) -> str | None:
+   return text
+ 
+ 
++# ---- GitHub branch links ----
++
++INSTALLER_URL = "https://installer.comma.ai"
++
++
++@dataclass(frozen=True)
++class GithubBranch:
++  owner: str
++  repo: str
++  branch: str
++
++
++class NotInstallable(Exception):
++  """A GitHub link that installer.comma.ai can't install. The message is shown to the user."""
++
++
++def parse_github_branch(url: str) -> GithubBranch | None:
++  """github.com/<owner>/<repo>/tree/<branch>, with or without https:// or www., branch names may have
++  slashes. Returns None for anything else. Raises NotInstallable for a repo link without a branch."""
++  parsed = urlparse(url if "://" in url else f"https://{url}")
++  if parsed.netloc.lower() not in ("github.com", "www.github.com"):
++    return None
++  parts = [p for p in parsed.path.split("/") if p]
++  if len(parts) >= 4 and parts[2] == "tree":
++    return GithubBranch(parts[0], parts[1].removesuffix(".git"), "/".join(parts[3:]))
++  if len(parts) == 2:
++    raise NotInstallable(f"Pick a branch: github.com/{parts[0]}/{parts[1]} has no branch in it")
++  return None
++
++
++def _final_url(url: str, timeout: float) -> str | None:
++  """Where a GitHub page ends up after redirects, None if it doesn't exist."""
++  req = urllib.request.Request(url, headers={"User-Agent": "AGNOSSetup"})
++  try:
++    with urllib.request.urlopen(req, timeout=timeout) as response:
++      return response.geturl()
++  except urllib.error.HTTPError as e:
++    if e.code == 404:
++      return None
++    raise
++
++
++def github_installer_url(gh: GithubBranch, final_url=_final_url, timeout: float = 10) -> str:
++  """installer.comma.ai/<owner>/<branch> always clones github.com/<owner>/openpilot. Forks renamed from
++  openpilot (sunnypilot/sunnypilot, FrogAi/FrogPilot, dragonpilot/dragonpilot, ...) keep that name as a
++  redirect, so their branches install that way: check that the redirect leads to the linked repo."""
++  if gh.repo.lower() != "openpilot":
++    try:
++      end = final_url(f"https://github.com/{gh.owner}/openpilot", timeout)
++    except (urllib.error.URLError, OSError) as e:
++      raise NotInstallable("Couldn't reach GitHub to check this link") from e
++    path = [p.lower() for p in urlparse(end).path.split("/") if p] if end else []
++    if path[:2] != [gh.owner.lower(), gh.repo.lower()]:
++      raise NotInstallable(f"github.com/{gh.owner}/{gh.repo} can't be installed through installer.comma.ai")
++  return f"{INSTALLER_URL}/{gh.owner}/{gh.branch}"
++
++
+ # ---- camerad ----
+ 
+ def _bundled_camerad() -> str | None:
+diff --git a/openpilot/system/ui/lib/tests/test_qr_scan.py b/openpilot/system/ui/lib/tests/test_qr_scan.py
+index 94f8f98..298d778 100644
+--- a/openpilot/system/ui/lib/tests/test_qr_scan.py
++++ b/openpilot/system/ui/lib/tests/test_qr_scan.py
+@@ -4,13 +4,15 @@ import subprocess
+ import sys
+ import time
+ import unittest
++import urllib.error
+ 
+ import numpy as np
+ from msgq.visionipc import VisionIpcClient
+ 
+ from openpilot.cereal.visionipc import VisionStreamType
+ from openpilot.common import qrcode
+-from openpilot.system.ui.lib.qr_scan import CameradProcess, WifiCredentials, parse_software_qr, parse_wifi_qr
++from openpilot.system.ui.lib.qr_scan import (CameradProcess, GithubBranch, NotInstallable, WifiCredentials, github_installer_url,
++                                             parse_github_branch, parse_software_qr, parse_wifi_qr)
+ 
+ 
+ class TestParseWifi(unittest.TestCase):
+@@ -57,6 +59,57 @@ class TestParseSoftware(unittest.TestCase):
+       self.assertIsNone(parse_software_qr(text), text)
+ 
+ 
++class TestGithubBranch(unittest.TestCase):
++  REDIRECTS = {  # github.com/<owner>/openpilot -> where GitHub sends it
++    "sunnypilot": "https://github.com/sunnypilot/sunnypilot",
++    "FrogAi": "https://github.com/FrogAi/FrogPilot",
++    "dragonpilot": "https://github.com/dragonpilot/dragonpilot",
++  }
++
++  def final_url(self, url, timeout):
++    owner = url.split("/")[3].lower()  # GitHub owners are case insensitive
++    return next((v for k, v in self.REDIRECTS.items() if k.lower() == owner), None)  # None: 404
++
++  def test_parse(self):
++    for url, expected in [
++      ("https://github.com/sunnypilot/sunnypilot/tree/release", GithubBranch("sunnypilot", "sunnypilot", "release")),
++      ("github.com/FrogAi/FrogPilot/tree/FrogPilot-Testing", GithubBranch("FrogAi", "FrogPilot", "FrogPilot-Testing")),
++      ("https://www.github.com/commaai/openpilot/tree/feature/new-ui?tab=readme#top", GithubBranch("commaai", "openpilot", "feature/new-ui")),
++      ("https://github.com/commaai/openpilot.git/tree/nightly", GithubBranch("commaai", "openpilot", "nightly")),
++    ]:
++      self.assertEqual(parse_github_branch(url), expected, url)
++
++  def test_not_a_branch_link(self):
++    for url in ("https://installer.comma.ai/commaai/nightly", "commaai/nightly", "https://github.com/commaai/openpilot/blob/master/README.md",
++                "https://gitlab.com/a/openpilot/tree/b", "https://github.com/commaai"):
++      self.assertIsNone(parse_github_branch(url), url)
++
++  def test_repo_without_branch(self):
++    with self.assertRaises(NotInstallable):
++      parse_github_branch("https://github.com/sunnypilot/sunnypilot")
++
++  def test_installer_url(self):
++    for gh, url in [
++      (GithubBranch("commaai", "openpilot", "release-mici"), "https://installer.comma.ai/commaai/release-mici"),
++      (GithubBranch("sunnypilot", "sunnypilot", "staging"), "https://installer.comma.ai/sunnypilot/staging"),
++      (GithubBranch("frogai", "frogpilot", "FrogPilot"), "https://installer.comma.ai/frogai/FrogPilot"),  # GitHub ignores case
++      (GithubBranch("dragonpilot", "dragonpilot", "beta"), "https://installer.comma.ai/dragonpilot/beta"),
++    ]:
++      self.assertEqual(github_installer_url(gh, self.final_url), url)
++
++  def test_not_installable(self):
++    for gh in (GithubBranch("someone", "mypilot", "main"),  # no <owner>/openpilot at all
++               GithubBranch("sunnypilot", "other-repo", "main")):  # <owner>/openpilot is a different repo
++      with self.assertRaises(NotInstallable):
++        github_installer_url(gh, self.final_url)
++
++  def test_github_unreachable(self):
++    def offline(url, timeout):
++      raise urllib.error.URLError("no network")
++    with self.assertRaisesRegex(NotInstallable, "reach GitHub"):
++      github_installer_url(GithubBranch("sunnypilot", "sunnypilot", "staging"), offline)
++
++
+ class TestCameradPipeline(unittest.TestCase):
+   """CameradProcess -> VisionIPC cabin stream -> decoder -> parser: the path the setup scanner takes,
+   with a fake camerad that shows a QR code to the cabin camera."""
+diff --git a/openpilot/system/ui/mici_setup.py b/openpilot/system/ui/mici_setup.py
+index b4cc2a2..bd388a0 100755
+--- a/openpilot/system/ui/mici_setup.py
++++ b/openpilot/system/ui/mici_setup.py
+@@ -20,7 +20,8 @@ from openpilot.common.swaglog import cloudlog
+ from openpilot.common.time_helpers import system_time_valid
+ from openpilot.common.utils import run_cmd
+ from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
+-from openpilot.system.ui.lib.qr_scan import CameradProcess, WifiCredentials, parse_software_qr, parse_wifi_qr
++from openpilot.system.ui.lib.qr_scan import (CameradProcess, NotInstallable, WifiCredentials, github_installer_url, parse_github_branch,
++                                             parse_software_qr, parse_wifi_qr)
+ from openpilot.system.ui.lib.wifi_manager import WifiManager, ConnectStatus
+ from openpilot.system.ui.widgets import Widget
+ from openpilot.system.ui.widgets.nav_widget import NavWidget
+@@ -553,6 +554,16 @@ class Setup(Widget):
+     gui_app.push_widget(self._downloading_page)
+ 
+   def _download_thread(self):
++    # a GitHub branch link, scanned or typed: install it through installer.comma.ai
++    try:
++      gh = parse_github_branch(self.download_url)
++      if gh is not None:
++        self.download_url = github_installer_url(gh)
++        cloudlog.info(f"GitHub branch {gh} -> {self.download_url}")
++    except NotInstallable as e:
++      self._download_failed_reason = str(e)
++      return
++
+     try:
+       import tempfile
+ 

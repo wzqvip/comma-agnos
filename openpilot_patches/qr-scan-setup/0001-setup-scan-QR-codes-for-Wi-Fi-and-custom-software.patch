@@ -1,0 +1,641 @@
+From 7361f52dec79c600a79f0d6f6ac15eb0662ff114 Mon Sep 17 00:00:00 2001
+From: Taco <wangziqi2002vip@163.com>
+Date: Wed, 16 Dec 2026 00:48:14 -0500
+Subject: [PATCH 1/5] setup: scan QR codes for Wi-Fi and custom software
+
+The comma four setup can now take input from the camera:
+- Wi-Fi: a "scan wi-fi QR code" card on the network page reads the
+  standard WIFI:T:...;S:...;P:...;; codes and connects
+- custom software: choose between scanning a QR code and typing the URL
+
+Frames come from camerad over VisionIPC (cabin camera) on device, or
+from a V4L2 camera / image file through ffmpeg (QR_CAMERA) for PC
+debugging. Decoding uses openpilot.common.qrcode.
+---
+ .../selfdrive/ui/mici/widgets/qr_scanner.py   | 138 +++++++++++
+ openpilot/system/ui/lib/qr_scan.py            | 217 ++++++++++++++++++
+ openpilot/system/ui/lib/tests/test_qr_scan.py | 132 +++++++++++
+ openpilot/system/ui/mici_setup.py             |  53 ++++-
+ 4 files changed, 533 insertions(+), 7 deletions(-)
+ create mode 100644 openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
+ create mode 100644 openpilot/system/ui/lib/qr_scan.py
+ create mode 100644 openpilot/system/ui/lib/tests/test_qr_scan.py
+
+diff --git a/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py b/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
+new file mode 100644
+index 0000000..f60d2f4
+--- /dev/null
++++ b/openpilot/selfdrive/ui/mici/widgets/qr_scanner.py
+@@ -0,0 +1,138 @@
++import threading
++from collections.abc import Callable
++
++import numpy as np
++import raylib_nb as rl
++
++from openpilot.common import qrcode
++from openpilot.system.ui.lib.application import FontWeight, TextAlignment, gui_app
++from openpilot.system.ui.lib.qr_scan import CameraSource, open_camera
++from openpilot.system.ui.widgets.label import gui_label
++from openpilot.system.ui.widgets.nav_widget import NavWidget
++
++HINT_COLOR = rl.Color(255, 255, 255, int(255 * 0.9))
++SHADE_COLOR = rl.Color(0, 0, 0, 150)
++
++
++class QRScanDialog[T](NavWidget):
++  """Full screen camera preview that decodes QR codes until `parse` accepts one, then dismisses
++  and hands the parsed value to `on_result`. Swipe down to cancel."""
++  SCAN_INTERVAL_S = 0.25
++  INVALID_CODE_DURATION_S = 1.5
++
++  def __init__(self, hint: str, invalid_hint: str, parse: Callable[[str], T | None], on_result: Callable[[T], None],
++               camera_factory: Callable[[], CameraSource] = open_camera):
++    super().__init__()
++    self._hint = hint
++    self._invalid_hint = invalid_hint
++    self._parse = parse
++    self._on_result = on_result
++    self._camera_factory = camera_factory
++    self._camera: CameraSource | None = None
++    self._texture: rl.Texture | None = None
++    self._texture_size = (0, 0)
++    self._shown_frame_id = 0
++    self._detected = False
++    self._last_scan_time = 0.0
++    self._invalid_code_until = 0.0
++    self._scan_thread: threading.Thread | None = None
++    self._scan_result: str | None = None
++    self.set_rect(rl.Rectangle(0, 0, gui_app.width, gui_app.height))
++
++  def show_event(self):
++    super().show_event()
++    self._detected = False
++    self._invalid_code_until = 0.0
++    self._shown_frame_id = 0
++    self._camera = self._camera_factory()
++
++  def hide_event(self):
++    super().hide_event()
++    self._close_camera()
++
++  def __del__(self):
++    self._close_camera()
++
++  def _close_camera(self):
++    if self._camera is not None:
++      self._camera.close()
++      self._camera = None
++
++  def _update_state(self):
++    super()._update_state()
++    if self._camera is None:
++      return
++
++    frame_id, frame = self._camera.read()
++    if frame is None:
++      return
++    if frame_id != self._shown_frame_id:
++      self._shown_frame_id = frame_id
++      self._upload(frame)
++
++    now = rl.get_time()
++    if self._detected or now < self._invalid_code_until:
++      return
++
++    if self._scan_thread is not None:
++      if self._scan_thread.is_alive():
++        return
++      self._scan_thread = None
++      data, self._scan_result = self._scan_result, None
++      if data is not None:
++        value = self._parse(data)
++        if value is None:
++          self._invalid_code_until = now + self.INVALID_CODE_DURATION_S
++          self._last_scan_time = self._invalid_code_until
++        else:
++          self._detected = True
++          self.dismiss(lambda: self._on_result(value))
++        return
++
++    if now - self._last_scan_time < self.SCAN_INTERVAL_S:
++      return
++    self._last_scan_time = now
++    self._scan_thread = threading.Thread(target=self._scan, args=(frame.copy(),), daemon=True)
++    self._scan_thread.start()
++
++  def _scan(self, gray: np.ndarray):
++    self._scan_result = qrcode.decode(gray)
++
++  def _upload(self, gray: np.ndarray):
++    h, w = gray.shape
++    gray = np.ascontiguousarray(gray)
++    if self._texture is None or self._texture_size != (w, h):
++      if self._texture is not None:
++        rl.unload_texture(self._texture)
++      image = rl.Image(gray, w, h, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
++      self._texture = rl.load_texture_from_image(image)
++      rl.set_texture_filter(self._texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
++      self._texture_size = (w, h)
++    else:
++      rl.update_texture(self._texture, gray)
++
++  def _render(self, rect: rl.Rectangle):
++    rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
++    rl.draw_rectangle_rec(rect, rl.BLACK)
++
++    error = self._camera.error if self._camera is not None else None
++    if self._texture is not None and self._shown_frame_id and not error:
++      # fill the screen, cropping the camera image to the screen's aspect ratio
++      tw, th = self._texture_size
++      scale = max(rect.width / tw, rect.height / th)
++      sw, sh = rect.width / scale, rect.height / scale
++      src = rl.Rectangle((tw - sw) / 2, (th - sh) / 2, sw, sh)
++      rl.draw_texture_pro(self._texture, src, rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
++
++      invalid = rl.get_time() < self._invalid_code_until
++      label_rect = rl.Rectangle(rect.x, rect.y + rect.height - 64, rect.width, 64)
++      rl.draw_rectangle_rec(label_rect, SHADE_COLOR)
++      gui_label(label_rect, self._invalid_hint if invalid else self._hint, font_size=32, font_weight=FontWeight.MEDIUM,
++                alignment=TextAlignment.CENTER, color=rl.Color(255, 105, 115, 255) if invalid else HINT_COLOR)
++    elif error:
++      gui_label(rl.Rectangle(rect.x + 20, rect.y, rect.width - 40, rect.height), "camera unavailable",
++                font_size=48, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
++    else:
++      gui_label(rect, "camera starting", font_size=54, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
++
++    rl.end_scissor_mode()
+diff --git a/openpilot/system/ui/lib/qr_scan.py b/openpilot/system/ui/lib/qr_scan.py
+new file mode 100644
+index 0000000..4ba40d5
+--- /dev/null
++++ b/openpilot/system/ui/lib/qr_scan.py
+@@ -0,0 +1,217 @@
++"""Camera frames and QR payload parsing for scanning setup input (Wi-Fi credentials, software URLs).
++
++Frame sources, picked with QR_CAMERA:
++  unset        comma hardware: the driver camera from camerad over VisionIPC; PC: /dev/video0
++  vipc         camerad (or webcamerad on PC) over VisionIPC
++  /dev/videoN  a V4L2 camera, read through ffmpeg
++  <file>       an image or video file, looped, for testing without a camera
++"""
++
++import os
++import re
++import subprocess
++import threading
++import time
++from dataclasses import dataclass
++from urllib.parse import urlparse
++
++import numpy as np
++
++from openpilot.cereal.visionipc import VisionStreamType
++from openpilot.common.hardware import COMMA_HARDWARE
++from openpilot.common.swaglog import cloudlog
++
++# ---- payloads ----
++
++SOFTWARE_SHORTHAND_RE = re.compile(r"^([^/.\s]+)/([^/\s]+)$")  # user/branch, as typed in the custom software URL box
++
++
++@dataclass(frozen=True)
++class WifiCredentials:
++  ssid: str
++  password: str
++  security: str  # WPA, WEP, SAE or nopass, as given by T:
++  hidden: bool
++
++
++def _split_unescaped(text: str, sep: str) -> list[str]:
++  parts, cur, escaped = [], [], False
++  for ch in text:
++    if escaped:
++      cur.append(ch)
++      escaped = False
++    elif ch == "\\":
++      cur.append(ch)
++      escaped = True
++    elif ch == sep:
++      parts.append("".join(cur))
++      cur = []
++    else:
++      cur.append(ch)
++  parts.append("".join(cur))
++  return parts
++
++
++def _unescape(value: str) -> str:
++  return re.sub(r"\\(.)", r"\1", value)
++
++
++def parse_wifi_qr(text: str) -> WifiCredentials | None:
++  """Parse the de facto Wi-Fi QR format, e.g. WIFI:T:WPA;S:my network;P:pass\\;word;H:false;;
++  Fields come in any order; \\ escapes ; , : " and \\. Returns None if the text isn't a usable Wi-Fi code."""
++  if not text[:5].upper() == "WIFI:":
++    return None
++
++  fields: dict[str, str] = {}
++  for part in _split_unescaped(text[5:], ";"):
++    if not part:
++      continue
++    key, colon, value = part.partition(":")
++    if not colon:
++      return None
++    fields[key.upper()] = value
++
++  ssid = _unescape(fields.get("S", ""))
++  if not ssid:
++    return None
++
++  password = _unescape(fields.get("P", ""))
++  security = fields.get("T", "WPA" if password else "nopass").upper() or "nopass"
++  if security == "NOPASS":
++    security = "nopass"
++    password = ""
++  elif security not in ("WPA", "WPA2", "WPA3", "SAE"):
++    return None  # WEP and enterprise (WPA2-EAP) networks aren't supported by the setup Wi-Fi connect
++  elif not 8 <= len(password) <= 63 and not re.fullmatch(r"[0-9a-fA-F]{64}", password):
++    return None  # not a valid WPA passphrase or raw PSK
++
++  hidden = fields.get("H", "").lower() == "true"
++  return WifiCredentials(ssid, password, security, hidden)
++
++
++def parse_software_qr(text: str) -> str | None:
++  """Accept an installer URL (http/https), a bare host/path, or the user/branch shorthand that the
++  custom software box takes. Returns the text to hand to Setup._download, or None."""
++  text = text.strip()
++  if not text or any(c.isspace() for c in text) or text[:5].upper() == "WIFI:":
++    return None
++
++  if SOFTWARE_SHORTHAND_RE.match(text):
++    return text
++
++  parsed = urlparse(text if "://" in text else f"https://{text}")
++  if parsed.scheme not in ("http", "https") or "." not in parsed.netloc:
++    return None
++  return text
++
++
++# ---- frame sources ----
++
++class CameraSource:
++  """Latest grayscale frame of a camera. Subclasses fill self._frame from their own thread or in read()."""
++
++  def __init__(self):
++    self._frame: np.ndarray | None = None
++    self._frame_id = 0
++    self.error: str | None = None
++
++  def read(self) -> tuple[int, np.ndarray | None]:
++    """Returns (frame id, gray frame). The id increases with each new frame."""
++    return self._frame_id, self._frame
++
++  def close(self):
++    pass
++
++
++class FfmpegCameraSource(CameraSource):
++  """V4L2 camera or image/video file, decoded by ffmpeg to gray frames of a fixed size."""
++
++  def __init__(self, src: str, width: int = 640, height: int = 480, fps: int = 15):
++    super().__init__()
++    self._w, self._h = width, height
++    self._closing = False
++    if src.startswith("/dev/video"):
++      inp = ["-f", "v4l2", "-i", src]
++    else:
++      inp = ["-re", "-stream_loop", "-1", "-i", src]  # loop files, paced like a camera
++    # keep the aspect ratio, pad to the fixed output size
++    vf = ",".join([f"fps={fps}", f"scale={width}:{height}:force_original_aspect_ratio=decrease",
++                   f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=white"])
++    cmd = ["ffmpeg", "-v", "error", "-nostdin", *inp, "-vf", vf, "-pix_fmt", "gray", "-f", "rawvideo", "-"]
++    try:
++      self._proc: subprocess.Popen | None = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    except OSError as e:
++      self._proc = None
++      self.error = f"can't start ffmpeg: {e}"
++      return
++    self._thread = threading.Thread(target=self._run, daemon=True)
++    self._thread.start()
++
++  def _run(self):
++    proc = self._proc
++    assert proc is not None and proc.stdout is not None and proc.stderr is not None
++    size = self._w * self._h
++    while True:
++      buf = proc.stdout.read(size)
++      if len(buf) < size:
++        break
++      self._frame = np.frombuffer(buf, dtype=np.uint8).reshape(self._h, self._w)
++      self._frame_id += 1
++    if self._closing:
++      return
++    err = proc.stderr.read().decode(errors="replace").strip()
++    self.error = err.splitlines()[-1] if err else "camera stream ended"
++    cloudlog.warning(f"QR camera stopped: {self.error}")
++
++  def close(self):
++    proc, self._proc = self._proc, None
++    if proc is None:
++      return
++    self._closing = True
++    if proc.poll() is None:
++      proc.kill()
++    proc.wait()
++    self._thread.join(timeout=1.0)
++    for pipe in (proc.stdout, proc.stderr):
++      if pipe is not None:
++        pipe.close()
++
++
++class VisionIpcCameraSource(CameraSource):
++  """Y plane of a camerad stream. camerad has to be running."""
++
++  CONNECT_INTERVAL_S = 0.2
++
++  def __init__(self, stream: VisionStreamType = VisionStreamType.VISION_STREAM_CABIN):
++    super().__init__()
++    from msgq.visionipc import VisionIpcClient  # only built where openpilot is
++    self._client = VisionIpcClient("camerad", stream, conflate=True)
++    self._last_connect = 0.0
++
++  def read(self) -> tuple[int, np.ndarray | None]:
++    if not self._client.is_connected():
++      now = time.monotonic()
++      if now - self._last_connect < self.CONNECT_INTERVAL_S:
++        return self._frame_id, self._frame
++      self._last_connect = now
++      if not self._client.connect(False) or not self._client.num_buffers:
++        return self._frame_id, self._frame
++    buf = self._client.recv(timeout_ms=0)
++    if buf is not None:
++      y = np.frombuffer(buf.data, dtype=np.uint8, count=buf.height * buf.stride).reshape(buf.height, buf.stride)
++      self._frame = y[:, :buf.width].copy()  # the vision buffer is recycled
++      self._frame_id += 1
++    return self._frame_id, self._frame
++
++
++def open_camera() -> CameraSource:
++  src = os.getenv("QR_CAMERA") or ("vipc" if COMMA_HARDWARE else "/dev/video0")
++  try:
++    if src == "vipc":
++      return VisionIpcCameraSource()
++    return FfmpegCameraSource(src)
++  except Exception as e:
++    cloudlog.exception(f"failed to open QR camera {src}")
++    source = CameraSource()
++    source.error = str(e)
++    return source
+diff --git a/openpilot/system/ui/lib/tests/test_qr_scan.py b/openpilot/system/ui/lib/tests/test_qr_scan.py
+new file mode 100644
+index 0000000..5fe1f20
+--- /dev/null
++++ b/openpilot/system/ui/lib/tests/test_qr_scan.py
+@@ -0,0 +1,132 @@
++import shutil
++import tempfile
++import time
++import unittest
++from pathlib import Path
++
++import numpy as np
++
++from openpilot.common import qrcode
++from openpilot.system.ui.lib.qr_scan import FfmpegCameraSource, WifiCredentials, parse_software_qr, parse_wifi_qr
++
++
++def qr_matrix(data: str) -> np.ndarray:
++  raw = data.encode()
++  for version in range(1, 21):
++    count_bits = 8 if version <= 9 else 16
++    if 4 + count_bits + len(raw) * 8 <= qrcode._capacity(version) * 8:
++      return qrcode._Qr(version, raw).modules
++  raise ValueError("too long")
++
++
++def write_pgm(path: Path, gray: np.ndarray):
++  h, w = gray.shape
++  path.write_bytes(f"P5\n{w} {h}\n255\n".encode() + gray.astype(np.uint8).tobytes())
++
++
++def camera_scene(data: str, box: int = 8, size: tuple[int, int] = (1280, 720), seed: int = 0) -> np.ndarray:
++  """A QR code printed somewhere in a noisy, unevenly lit 720p frame."""
++  rng = np.random.default_rng(seed)
++  m = np.pad(qr_matrix(data), 4)
++  code = np.repeat(np.repeat(np.where(m, 30, 225), box, axis=0), box, axis=1)
++  w, h = size
++  img = np.full((h, w), 180.0)
++  img += np.linspace(-40, 30, w)[None, :]  # lighting gradient
++  y0, x0 = (h - code.shape[0]) // 2 + 20, (w - code.shape[1]) // 2 - 90
++  img[y0:y0 + code.shape[0], x0:x0 + code.shape[1]] = code + np.linspace(-25, 20, code.shape[1])[None, :]
++  img += rng.normal(0, 6, img.shape)
++  return np.clip(img, 0, 255).astype(np.uint8)
++
++
++class TestParseWifi(unittest.TestCase):
++  def test_basic(self):
++    self.assertEqual(parse_wifi_qr("WIFI:T:WPA;S:comma;P:password123;;"),
++                     WifiCredentials("comma", "password123", "WPA", False))
++
++  def test_any_order_lowercase_prefix_hidden(self):
++    self.assertEqual(parse_wifi_qr("wifi:H:true;P:password123;S:home net;T:WPA2;;"),
++                     WifiCredentials("home net", "password123", "WPA2", True))
++
++  def test_escapes(self):
++    creds = parse_wifi_qr(r'WIFI:S:my\;net\:\,x;T:WPA;P:pa\\ss\;word\";;')
++    assert creds is not None
++    self.assertEqual(creds.ssid, "my;net:,x")
++    self.assertEqual(creds.password, 'pa\\ss;word"')
++
++  def test_open_network(self):
++    self.assertEqual(parse_wifi_qr("WIFI:S:cafe;T:nopass;P:;;"), WifiCredentials("cafe", "", "nopass", False))
++    self.assertEqual(parse_wifi_qr("WIFI:S:cafe;;"), WifiCredentials("cafe", "", "nopass", False))
++
++  def test_password_without_type_is_wpa(self):
++    self.assertEqual(parse_wifi_qr("WIFI:S:x;P:password123;;").security, "WPA")
++
++  def test_raw_psk(self):
++    self.assertIsNotNone(parse_wifi_qr("WIFI:S:x;T:WPA;P:" + "ab" * 32 + ";;"))
++
++  def test_rejected(self):
++    for text in ("", "https://comma.ai", "WIFI:", "WIFI:T:WPA;P:password123;;",  # no ssid
++                 "WIFI:S:x;T:WEP;P:abcde;;", "WIFI:S:x;T:WPA2-EAP;E:PEAP;I:me;P:password123;;",  # unsupported security
++                 "WIFI:S:x;T:WPA;P:short;;", "WIFI:S:x;T:WPA;P:" + "z" * 64 + ";;",  # not a valid passphrase
++                 "WIFI:S:x;garbage;;"):
++      self.assertIsNone(parse_wifi_qr(text), text)
++
++
++class TestParseSoftware(unittest.TestCase):
++  def test_accepted(self):
++    for text in ("https://installer.comma.ai/commaai/master", "http://example.com/installer", "installer.comma.ai/x/y",
++                 "commaai/nightly", "  sunnypilot/release  "):
++      self.assertEqual(parse_software_qr(text), text.strip(), text)
++
++  def test_rejected(self):
++    for text in ("", "hello", "WIFI:S:x;;", "ftp://example.com/x", "https://localhost/x", "has space/branch", "a/b/c"):
++      self.assertIsNone(parse_software_qr(text), text)
++
++
++@unittest.skipIf(shutil.which("ffmpeg") is None, "needs ffmpeg")
++class TestCameraPipeline(unittest.TestCase):
++  """Frame source -> decoder -> parser, the path the setup scanner takes, with a still image as the camera."""
++
++  def scan(self, data: str, **kwargs) -> str | None:
++    with tempfile.TemporaryDirectory() as tmp:
++      path = Path(tmp) / "scene.pgm"
++      write_pgm(path, camera_scene(data, **kwargs))
++      source = FfmpegCameraSource(str(path))
++      try:
++        deadline = time.monotonic() + 10
++        while time.monotonic() < deadline:
++          _, frame = source.read()
++          if frame is not None:
++            self.assertEqual(frame.shape, (480, 640))
++            return qrcode.decode(frame)
++          self.assertIsNone(source.error)
++          time.sleep(0.05)
++        self.fail("no frame from ffmpeg")
++      finally:
++        source.close()
++
++  def test_wifi(self):
++    payload = "WIFI:T:WPA;S:comma-test;P:hunter2hunter2;;"
++    decoded = self.scan(payload)
++    self.assertEqual(decoded, payload)
++    self.assertEqual(parse_wifi_qr(decoded), WifiCredentials("comma-test", "hunter2hunter2", "WPA", False))
++
++  def test_software_url(self):
++    payload = "https://installer.comma.ai/commaai/release3"
++    decoded = self.scan(payload)
++    self.assertEqual(decoded, payload)
++    self.assertEqual(parse_software_qr(decoded), payload)
++
++  def test_missing_file_reports_error(self):
++    source = FfmpegCameraSource("/nonexistent/camera.png")
++    try:
++      deadline = time.monotonic() + 10
++      while source.error is None and time.monotonic() < deadline:
++        time.sleep(0.05)
++      self.assertIsNotNone(source.error)
++      self.assertIsNone(source.read()[1])
++    finally:
++      source.close()
++
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/openpilot/system/ui/mici_setup.py b/openpilot/system/ui/mici_setup.py
+index 19a7e1d..4209d31 100755
+--- a/openpilot/system/ui/mici_setup.py
++++ b/openpilot/system/ui/mici_setup.py
+@@ -19,6 +19,7 @@ from openpilot.common.swaglog import cloudlog
+ from openpilot.common.time_helpers import system_time_valid
+ from openpilot.common.utils import run_cmd
+ from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
++from openpilot.system.ui.lib.qr_scan import WifiCredentials, parse_software_qr, parse_wifi_qr
+ from openpilot.system.ui.lib.wifi_manager import WifiManager, ConnectStatus
+ from openpilot.system.ui.widgets import Widget
+ from openpilot.system.ui.widgets.nav_widget import NavWidget
+@@ -28,7 +29,8 @@ from openpilot.system.ui.widgets.slider import LargerSlider
+ from openpilot.selfdrive.ui.mici.layouts.settings.network import WifiNetworkButton
+ from openpilot.selfdrive.ui.mici.layouts.settings.network.wifi_ui import WifiUIMici
+ from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog, BigConfirmationCircleButton
+-from openpilot.selfdrive.ui.mici.widgets.button import GreyBigButton, BigPillButton
++from openpilot.selfdrive.ui.mici.widgets.button import BigButton, GreyBigButton, BigPillButton
++from openpilot.selfdrive.ui.mici.widgets.qr_scanner import QRScanDialog
+ 
+ NetworkType = log.DeviceState.NetworkType
+ 
+@@ -189,6 +191,22 @@ class CustomSoftwareWarningPage(NavScroller):
+     ])
+ 
+ 
++class CustomSoftwareSourcePage(NavScroller):
++  def __init__(self, scan_callback: Callable, type_callback: Callable):
++    super().__init__()
++
++    scan_button = BigButton("scan\nQR code", "", gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64))
++    scan_button.set_click_callback(scan_callback)
++    type_button = BigButton("type\nURL")
++    type_button.set_click_callback(type_callback)
++
++    self._scroller.add_widgets([
++      GreyBigButton("custom software", "scan a QR code or\ntype the URL"),
++      scan_button,
++      type_button,
++    ])
++
++
+ # TODO: unifi with updater's progress page
+ class DownloadingPage(NavWidget):
+   def __init__(self):
+@@ -272,6 +290,9 @@ class NetworkSetupPageBase(NavScroller):
+     self._wifi_button = WifiNetworkButton(self._wifi_manager)
+     self._wifi_button.set_click_callback(lambda: gui_app.push_widget(self._wifi_ui))
+ 
++    self._scan_wifi_button = BigButton("scan wi-fi\nQR code", "", gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64))
++    self._scan_wifi_button.set_click_callback(self._push_wifi_scanner)
++
+     self._prev_has_internet = False
+     self._prev_wifi_connected = False
+     self._pending_has_internet_scroll: float | None = None  # stores time to use as delay
+@@ -292,12 +313,21 @@ class NetworkSetupPageBase(NavScroller):
+     self._scroller.add_widgets([
+       self._connect_button,
+       self._wifi_button,
++      self._scan_wifi_button,
+       self._continue_button,
+       self._waiting_button,
+     ])
+ 
+     gui_app.add_nav_stack_tick(self._nav_stack_tick)
+ 
++  def _push_wifi_scanner(self):
++    gui_app.push_widget(QRScanDialog("point at a wi-fi QR code", "not a wi-fi QR code",
++                                     parse_wifi_qr, self._connect_scanned_wifi))
++
++  def _connect_scanned_wifi(self, creds: WifiCredentials):
++    cloudlog.info(f"connecting to scanned wi-fi network {creds.ssid!r} ({creds.security}, hidden={creds.hidden})")
++    self._wifi_manager.connect_to_network(creds.ssid, creds.password, hidden=creds.hidden)
++
+   def show_event(self):
+     super().show_event()
+     # make sure we populate strength and ip immediately if already have wifi
+@@ -419,6 +449,8 @@ class Setup(Widget):
+ 
+     self._custom_software_warning_page = CustomSoftwareWarningPage(lambda: self._push_network_setup(True), self._pop_to_software_selection)
+ 
++    self._custom_software_source_page = CustomSoftwareSourcePage(self._push_software_scanner, self._push_software_keyboard)
++
+     self._downloading_page = DownloadingPage()
+ 
+     gui_app.add_nav_stack_tick(self._nav_stack_tick)
+@@ -451,13 +483,20 @@ class Setup(Widget):
+     if not custom_software:
+       self._download(OPENPILOT_URL)
+     else:
+-      def handle_keyboard_result(text):
+-        url = text.strip()
+-        if url:
+-          self._download(url)
++      gui_app.push_widget(self._custom_software_source_page)
++
++  def _push_software_scanner(self):
++    gui_app.push_widget(QRScanDialog("point at a software QR code", "not a software URL",
++                                     parse_software_qr, self._download))
++
++  def _push_software_keyboard(self):
++    def handle_keyboard_result(text):
++      url = text.strip()
++      if url:
++        self._download(url)
+ 
+-      keyboard = BigInputDialog("custom software URL...", confirm_callback=handle_keyboard_result, auto_return_to_letters="./")
+-      gui_app.push_widget(keyboard)
++    keyboard = BigInputDialog("custom software URL...", confirm_callback=handle_keyboard_result, auto_return_to_letters="./")
++    gui_app.push_widget(keyboard)
+ 
+   def _download(self, url: str):
+     # autocomplete incomplete URLs
