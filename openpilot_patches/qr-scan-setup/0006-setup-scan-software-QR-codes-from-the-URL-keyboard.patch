@@ -1,7 +1,7 @@
 From 94426a2c4ba25ea0f218f471132202e4ec14ae35 Mon Sep 17 00:00:00 2001
 From: Taco <wangziqi2002vip@163.com>
 Date: Wed, 16 Dec 2026 15:51:32 -0500
-Subject: [PATCH 6/6] setup: scan software QR codes from the URL keyboard
+Subject: [PATCH 6/7] setup: scan software QR codes from the URL keyboard
 
 Choosing custom software opened a page asking whether to scan a QR code
 or type the URL. Go straight to the URL keyboard like before, and put a

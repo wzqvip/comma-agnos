@@ -1,7 +1,7 @@
 From f6006db47cd561e8234e816925cdb5b60a1add87 Mon Sep 17 00:00:00 2001
 From: Taco <wangziqi2002vip@163.com>
 Date: Wed, 16 Dec 2026 03:55:59 -0500
-Subject: [PATCH 5/6] setup: install GitHub branch links through
+Subject: [PATCH 5/7] setup: install GitHub branch links through
  installer.comma.ai
 
 A scanned or typed github.com/<owner>/<repo>/tree/<branch> link

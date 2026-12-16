@@ -1,7 +1,7 @@
 From 2d5d5fc8c2e06e1f81d6c0d802a5e09f723785e4 Mon Sep 17 00:00:00 2001
 From: Taco <wangziqi2002vip@163.com>
 Date: Wed, 16 Dec 2026 01:00:55 -0500
-Subject: [PATCH 2/6] setup: scan QR codes with the cabin camera, like eSIM
+Subject: [PATCH 2/7] setup: scan QR codes with the cabin camera, like eSIM
 
 - the eSIM QR scanner becomes a shared QRScannerDialog (camera view,
   validator and hints passed in); eSIM keeps its behaviour
