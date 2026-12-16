@@ -4,7 +4,8 @@ AGNOS's setup, reset and updater are built from openpilot (`openpilot/system/ui/
 `userspace/root/usr/comma/agnos-apps.tar.xz`. These patches add QR code input to the comma four setup:
 
 - **Wi-Fi**: a "scan wi-fi QR code" card on the network page reads `WIFI:T:...;S:...;P:...;;` codes and connects.
-- **Software**: custom software can be scanned or typed. Installer URLs, `user/branch`, and GitHub branch links
+- **Software**: the custom software URL keyboard shows a QR code button where backspace goes while nothing is
+  typed; tapping it opens the scanner. Installer URLs, `user/branch`, and GitHub branch links
   (`github.com/<owner>/<repo>/tree/<branch>`) work. A GitHub link installs through
   `installer.comma.ai/<owner>/<branch>` when `github.com/<owner>/openpilot` redirects to that repo, as it does
   for forks renamed from openpilot (sunnypilot, FrogPilot, dragonpilot).

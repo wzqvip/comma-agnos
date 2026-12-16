@@ -3,6 +3,7 @@
     - [ ] Wifi
     - [ ] Software
     - Setup scans with the cabin camera, like openpilot's eSIM scanner (openpilot branch `qr-scan-setup`).
+    - Software: the custom software URL keyboard has a QR code button where backspace goes while nothing is typed.
     - Phones show Wi-Fi codes differently:
         - Motorola: a standard square QR code, scanned within a fraction of a second.
         - Google Pixel: the default Share Wi-Fi code is stylized (ring-and-dot finders, dot and pill modules). The decoder retries such codes with looser finder matching and darkest-point module sampling.

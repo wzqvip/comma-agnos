@@ -1,7 +1,7 @@
 From 6209ad9b0789a4c47b5c872f8465ea874ab0616e Mon Sep 17 00:00:00 2001
 From: Taco <wangziqi2002vip@163.com>
 Date: Wed, 16 Dec 2026 03:05:36 -0500
-Subject: [PATCH 4/5] qrcode: decode Google Pixel's stylized Share Wi-Fi codes
+Subject: [PATCH 4/6] qrcode: decode Google Pixel's stylized Share Wi-Fi codes
 
 Pixel draws dark modules as dots and pills smaller than the module, with
 faint dots on light ones. Seen by the cabin camera at ~4 px per module,

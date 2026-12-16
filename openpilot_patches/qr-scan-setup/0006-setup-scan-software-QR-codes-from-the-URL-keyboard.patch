@@ -1,0 +1,135 @@
+From 94426a2c4ba25ea0f218f471132202e4ec14ae35 Mon Sep 17 00:00:00 2001
+From: Taco <wangziqi2002vip@163.com>
+Date: Wed, 16 Dec 2026 15:51:32 -0500
+Subject: [PATCH 6/6] setup: scan software QR codes from the URL keyboard
+
+Choosing custom software opened a page asking whether to scan a QR code
+or type the URL. Go straight to the URL keyboard like before, and put a
+QR code button where backspace goes while nothing is typed: tapping it
+opens the scanner. Typing swaps it back to backspace.
+
+BigInputDialog takes the button as an optional scan_callback; other
+keyboards don't pass one and are unchanged.
+---
+ openpilot/selfdrive/ui/mici/widgets/dialog.py | 27 ++++++++++++++++++-
+ openpilot/system/ui/mici_setup.py             | 22 +++------------
+ 2 files changed, 29 insertions(+), 20 deletions(-)
+
+diff --git a/openpilot/selfdrive/ui/mici/widgets/dialog.py b/openpilot/selfdrive/ui/mici/widgets/dialog.py
+index 2169d68..aaaabc1 100644
+--- a/openpilot/selfdrive/ui/mici/widgets/dialog.py
++++ b/openpilot/selfdrive/ui/mici/widgets/dialog.py
+@@ -104,7 +104,9 @@ class BigInputDialog(BigDialogBase):
+                minimum_length: int = 1,
+                confirm_callback: Callable[[str], None] | None = None,
+                auto_return_to_letters: str = "",
+-               text_validator: Callable[[str], bool] | None = None):
++               text_validator: Callable[[str], bool] | None = None,
++               scan_callback: Callable[[], None] | None = None):
++    """scan_callback: while nothing is typed, the top right shows a QR code button (where backspace goes) that calls it."""
+     super().__init__()
+     self._hint_label = UnifiedLabel(hint, font_size=35, text_color=rl.Color(255, 255, 255, int(255 * 0.35)),
+                                     font_weight=FontWeight.MEDIUM)
+@@ -118,6 +120,9 @@ class BigInputDialog(BigDialogBase):
+     self._backspace_img = gui_app.texture("icons_mici/settings/keyboard/backspace.png", 42, 36)
+     self._backspace_img_alpha = FirstOrderFilter(0, 0.05, 1 / gui_app.target_fps)
+ 
++    self._scan_callback = scan_callback
++    self._scan_icon_alpha = FirstOrderFilter(255 if scan_callback else 0, 0.05, 1 / gui_app.target_fps)
++
+     self._enter_img = gui_app.texture("icons_mici/settings/keyboard/enter.png", 76, 62)
+     self._enter_disabled_img = gui_app.texture("icons_mici/settings/keyboard/enter_disabled.png", 76, 62)
+     self._enter_img_alpha = FirstOrderFilter(0, 0.05, 1 / gui_app.target_fps)
+@@ -201,6 +206,13 @@ class BigInputDialog(BigDialogBase):
+       color = rl.Color(255, 255, 255, int(self._backspace_img_alpha.x))
+       rl.draw_texture_ex(self._backspace_img, rl.Vector2(self._rect.width - self._backspace_img.width - 27, self._rect.y + 14), 0.0, 1.0, color)
+ 
++    # the QR code button takes backspace's place while there's nothing to delete
++    self._scan_icon_alpha.update(255 * (self._scan_callback is not None and not text))
++    if self._scan_icon_alpha.x > 1:
++      size = self._backspace_img.height + 4
++      _draw_qr_icon(self._rect.width - (self._backspace_img.width + size) / 2 - 27, self._rect.y + 12, size,
++                    rl.Color(255, 255, 255, int(self._scan_icon_alpha.x)))
++
+     if not text and self._hint_label.text and not candidate_char:
+       # draw description if no text entered yet and not drawing candidate char
+       hint_rect = rl.Rectangle(text_field_rect.x, text_field_rect.y,
+@@ -241,11 +253,24 @@ class BigInputDialog(BigDialogBase):
+     # handle backspace icon click
+     if rl.check_collision_point_rec(rl.Vector2(mouse_pos.x, mouse_pos.y), self._top_right_button_rect) and self._backspace_img_alpha.x > 254:
+       self._keyboard.backspace()
++    elif (rl.check_collision_point_rec(rl.Vector2(mouse_pos.x, mouse_pos.y), self._top_right_button_rect) and
++          self._scan_callback is not None and not self._keyboard.text() and self._scan_icon_alpha.x > 254):
++      self._scan_callback()
+     elif rl.check_collision_point_rec(rl.Vector2(mouse_pos.x, mouse_pos.y), self._top_left_button_rect) and self._enter_img_alpha.x > 254:
+       # handle enter icon click
+       self._confirm_callback()
+ 
+ 
++def _draw_qr_icon(x: float, y: float, size: float, color: rl.Color):
++  """A small QR code glyph: three finder patterns and a few data modules on a 7x7 grid."""
++  m = size / 7
++  for fx, fy in ((0, 0), (4, 0), (0, 4)):
++    rl.draw_rectangle_lines_ex(rl.Rectangle(x + fx * m, y + fy * m, 3 * m, 3 * m), max(2.0, m * 0.6), color)
++    rl.draw_rectangle_rec(rl.Rectangle(x + (fx + 1) * m, y + (fy + 1) * m, m, m), color)
++  for dx, dy in ((4, 4), (6, 4), (5, 5), (4, 6), (6, 6)):
++    rl.draw_rectangle_rec(rl.Rectangle(x + dx * m, y + dy * m, m, m), color)
++
++
+ class BigConfirmationCircleButton(BigCircleButton):
+   def __init__(self, title: str, icon: rl.Texture, confirm_callback: Callable[[], None], exit_on_confirm: bool = True,
+                red: bool = False, icon_offset: tuple[int, int] = (0, 0)):
+diff --git a/openpilot/system/ui/mici_setup.py b/openpilot/system/ui/mici_setup.py
+index bd388a0..d5ce9f1 100755
+--- a/openpilot/system/ui/mici_setup.py
++++ b/openpilot/system/ui/mici_setup.py
+@@ -224,22 +224,6 @@ class CustomSoftwareWarningPage(NavScroller):
+     ])
+ 
+ 
+-class CustomSoftwareSourcePage(NavScroller):
+-  def __init__(self, scan_callback: Callable, type_callback: Callable):
+-    super().__init__()
+-
+-    scan_button = BigButton("scan\nQR code", "", gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64))
+-    scan_button.set_click_callback(scan_callback)
+-    type_button = BigButton("type\nURL")
+-    type_button.set_click_callback(type_callback)
+-
+-    self._scroller.add_widgets([
+-      GreyBigButton("custom software", "scan a QR code or\ntype the URL"),
+-      scan_button,
+-      type_button,
+-    ])
+-
+-
+ # TODO: unifi with updater's progress page
+ class DownloadingPage(NavWidget):
+   def __init__(self):
+@@ -486,7 +470,6 @@ class Setup(Widget):
+     self._custom_software_warning_page = CustomSoftwareWarningPage(lambda: self._push_network_setup(True), self._pop_to_software_selection)
+ 
+     self._software_scanner: SetupQRScannerDialog[str] | None = None
+-    self._custom_software_source_page = CustomSoftwareSourcePage(self._push_software_scanner, self._push_software_keyboard)
+ 
+     self._downloading_page = DownloadingPage()
+ 
+@@ -520,7 +503,7 @@ class Setup(Widget):
+     if not custom_software:
+       self._download(OPENPILOT_URL)
+     else:
+-      gui_app.push_widget(self._custom_software_source_page)
++      self._push_software_keyboard()
+ 
+   def _push_software_scanner(self):
+     if self._software_scanner is None:
+@@ -534,7 +517,8 @@ class Setup(Widget):
+       if url:
+         self._download(url)
+ 
+-    keyboard = BigInputDialog("custom software URL...", confirm_callback=handle_keyboard_result, auto_return_to_letters="./")
++    keyboard = BigInputDialog("custom software URL...", confirm_callback=handle_keyboard_result, auto_return_to_letters="./",
++                              scan_callback=self._push_software_scanner)
+     gui_app.push_widget(keyboard)
+ 
+   def _download(self, url: str):
